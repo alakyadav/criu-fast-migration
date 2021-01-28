@@ -1031,6 +1031,10 @@ int setup_tcp_server(char *type, char *addr, unsigned short *port)
 	struct sockaddr_storage saddr;
 	socklen_t slen = sizeof(saddr);
 
+
+	unsigned int socksize = 0;
+	socklen_t socklen = sizeof(socksize);
+
 	if (get_sockaddr_in(&saddr, addr, (*port))) {
 		return -1;
 	}
@@ -1049,6 +1053,36 @@ int setup_tcp_server(char *type, char *addr, unsigned short *port)
 		pr_perror("Unable to set SO_REUSEADDR");
 		goto out;
 	}
+
+
+	if (getsockopt(sk, SOL_SOCKET, SO_RCVBUF, &socksize, &socklen) == -1) {
+	  pr_info("error: could not get socket size\n");
+	  return -1;
+	}
+	else {
+	  pr_info("socket size (before): %u\n", socksize);
+	}
+
+
+	socksize = 6291456;
+	socklen = sizeof(socksize);
+
+	if (setsockopt(sk, SOL_SOCKET, SO_RCVBUF, &socksize, socklen) == -1) {
+	  pr_info("error: could not set socket size");
+	  return -1;
+	}
+	else {
+	  pr_info("successfully set socket size to %u\n", socksize);
+	}
+
+	if (getsockopt(sk, SOL_SOCKET, SO_RCVBUF, &socksize, &socklen) == -1) {
+	  pr_info("error: could not get socket size\n");
+	  return -1;
+	}
+	else {
+	  pr_info("socket size (after): %u\n", socksize);
+	}
+
 
 	if (bind(sk, (struct sockaddr *)&saddr, slen)) {
 		pr_perror("Can't bind %s server", type);

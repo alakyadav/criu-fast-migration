@@ -721,7 +721,7 @@ static int do_dump_one_shmem(int fd, void *addr, struct shmem_info *si)
 	if (!pp)
 		goto err;
 
-	err = open_page_xfer(&xfer, CR_FD_SHMEM_PAGEMAP, si->shmid);
+	err = open_page_xfer(&xfer, CR_FD_SHMEM_PAGEMAP, si->shmid, 0);
 	if (err)
 		goto err_pp;
 
@@ -781,7 +781,7 @@ again:
 	ret = dump_pages(pp, &xfer);
 
 err_xfer:
-	xfer.close(&xfer);
+	xfer.close(&xfer, 0);
 err_pp:
 	destroy_page_pipe(pp);
 err:
