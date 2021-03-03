@@ -34,6 +34,44 @@
 #include "protobuf.h"
 #include "images/pagemap.pb-c.h"
 
+#include "zlib/zlib.h"
+#include <string.h>
+
+
+int exists_in(int *seen_fds, int fd) {
+  for (int i = 0; i < NR_PIPES_PER_CHUNK; i++) {
+    if (seen_fds[i] == fd)
+      return 1;
+  }
+  return 0; 
+}
+
+int add_to(int *seen_fds, int fd) {
+  for (int i = 0; i < NR_PIPES_PER_CHUNK; i++) {
+    if (seen_fds[i] == -1) {
+      seen_fds[i] = fd;
+      return 0;
+    } 
+  }
+  return -1;
+}
+
+void init_pipe_fdlist(int *seen_fds) {
+  for (int i = 0; i < NR_PIPES_PER_CHUNK; i++) {
+    seen_fds[i] = -1;
+  }
+}
+
+int count_filled_entries(int *seen_fds) {
+  int count = 0;
+  for (int i = 0; i < NR_PIPES_PER_CHUNK; i++) {
+    if (seen_fds[i] != -1) {
+      count++;
+    }
+  }
+  return count;
+}
+
 static int task_reset_dirty_track(int pid)
 {
 	int ret;
@@ -307,6 +345,37 @@ static int xfer_pages(struct page_pipe *pp, struct page_xfer *xfer)
 	return ret;
 }
 
+int xfer_pages_comp(struct page_xfer *xfer, void *buf, unsigned have)
+{
+	int ret;
+
+	/*
+	 * Step 3 -- write pages into image (or delay writing for
+	 *           pre-dump action (see pre_dump_one_task)
+	 */
+	timing_start(TIME_MEMWRITE);
+	ret = page_xfer_dump_pages_comp(xfer, buf, have);
+	timing_stop(TIME_MEMWRITE);
+
+	return ret;
+}
+
+int xfer_pagemap_comp(struct page_pipe *pp, struct page_xfer *xfer)
+{
+	int ret;
+
+	/*
+	 * Step 3 -- write pages into image (or delay writing for
+	 *           pre-dump action (see pre_dump_one_task)
+	 */
+	//timing_start(TIME_MEMWRITE);
+	ret = page_xfer_dump_pagemap_comp(xfer, pp);
+	//timing_stop(TIME_MEMWRITE);
+	pr_info("sent one batch of iovs\n");
+
+	return ret;
+}
+
 static int detect_pid_reuse(struct pstree_item *item,
 			    struct proc_pid_stat* pps,
 			    InventoryEntry *parent_ie)
@@ -347,17 +416,35 @@ static int detect_pid_reuse(struct pstree_item *item,
 	return 0;
 }
 
+
 static int generate_vma_iovs(struct pstree_item *item, struct vma_area *vma,
 			     struct page_pipe *pp, struct page_xfer *xfer,
 			     struct parasite_dump_pages_args *args,
 			     struct parasite_ctl *ctl, pmc_t *pmc,
 			     bool has_parent, bool pre_dump,
-			     int parent_predump_mode)
+			     int parent_predump_mode,
+			     z_stream *strm,
+			     unsigned long long *uncomp_bytes,
+			     unsigned long long *comp_bytes)
 {
 	u64 off = 0;
 	u64 *map;
 	int ret;
 
+	FILE *buf_fd, *buf_fd_comp;
+	void *temp_buf, *temp_buf_comp;
+	int second_pipe[2];
+	int seen_fds[NR_PIPES_PER_CHUNK];
+	struct page_pipe_buf *curr_ppb;
+
+	int o_pip_sz;
+	int n_pip_sz;
+	ssize_t status;
+	int my_pid;
+	char file_name[200];
+
+	unsigned have;
+	int comp_ret;
 	if (!vma_area_is_private(vma, kdat.task_size) &&
 				!vma_area_is(vma, VMA_ANON_SHARED))
 		return 0;
@@ -421,19 +508,212 @@ static int generate_vma_iovs(struct pstree_item *item, struct vma_area *vma,
 	if (vma_area_is(vma, VMA_ANON_SHARED))
 		return add_shmem_area(item->pid->real, vma->e, map);
 
+
+	my_pid = item->pid->ns->virt;
+
+	//buf_fd = fopen(file_name, "ab+");
+
+
+	//buf_fd_comp = fopen(file_name, "ab+");
+
 again:
+	pr_info("generate_pagemap_begin\n");
 	ret = generate_iovs(item,vma, pp, map, &off, has_parent);
+	pr_info("generate_pagemap_end\n");
+
 	if (ret == -EAGAIN) {
 		BUG_ON(!(pp->flags & PP_CHUNK_MODE));
 
+		pr_info("drain_pages_begin_dump\n");
 		ret = drain_pages(pp, ctl, args);
-		if (!ret)
-			ret = xfer_pages(pp, xfer);
+		pr_info("drain_pages_end_dump\n");
+
 		if (!ret) {
-			page_pipe_reinit(pp);
-			goto again;
+
+		  pr_info("pagemap_send_begin\n");
+		  ret = xfer_pagemap_comp(pp, xfer);
+		  pr_info("pagemap_send_end\n");
+
+		  if (ret) {
+		    pr_info("error:  xfer_pagemap_comp returned %d\n", ret);
+		  }
 		}
+
+
+		init_pipe_fdlist(seen_fds);
+		list_for_each_entry(curr_ppb, &pp->bufs, l) {
+
+		  pr_info("Pipe read fd = %d\n", curr_ppb->p[0]);
+
+		  if (exists_in(seen_fds, curr_ppb->p[0])) {
+		    pr_info("Pipe seen before, and skipped\n");
+		    continue;
+		  }
+
+
+		  if (pipe(second_pipe)) {
+		    pr_info("Could not open new pipe\n");
+		  } 
+		  else {
+		    pr_info("Opened a new pipe\n");
+		  }
+
+
+		  o_pip_sz = fcntl(curr_ppb->p[0], F_GETPIPE_SZ, 0);
+
+		  n_pip_sz = fcntl(second_pipe[0], F_GETPIPE_SZ, 0);
+
+		  if (o_pip_sz != n_pip_sz) {
+		    n_pip_sz = fcntl(second_pipe[0], F_SETPIPE_SZ, o_pip_sz);
+		    if (o_pip_sz != n_pip_sz)
+		      pr_info("Pipe resize error: o_pip_sz = %d, n_pip_sz = %d\n", o_pip_sz, n_pip_sz);
+		  }
+
+
+		  if (close(curr_ppb->p[1])) {
+		      pr_info("error: Could not close write end of old pipe\n");
+		  }
+
+
+		  if (!ret) {
+
+                    pr_info("Calling mmap with size: %d\n", o_pip_sz);
+
+		    pr_info("mmap_begin\n");
+		    temp_buf = mmap(NULL, o_pip_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE |  MAP_ANONYMOUS, -1, 0);
+		    pr_info("mmap_end\n");
+
+		    if (temp_buf == MAP_FAILED) {
+		      pr_info("Error call to mmap failed: %s\n", strerror(errno));
+		    }
+                    else {
+                      pr_info("mmap returned: %p\n", temp_buf);
+                    }
+
+		    pr_info("mmap_begin\n");
+		    temp_buf_comp = mmap(NULL, o_pip_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		    pr_info("mmap_end\n");
+
+		    if (temp_buf_comp == MAP_FAILED) {
+		      pr_info("Error call to second mmap failed\n");
+		    }
+                    else {
+                      pr_info("second mmap returned: %p\n", temp_buf_comp);
+                    }
+
+		    pr_info("pipe_to_criu_begin\n");
+		    status = read(curr_ppb->p[0], temp_buf, o_pip_sz);
+		    pr_info("pipe_to_criu_end\n");
+
+		    if (status == -1) {
+		      pr_info("Error while reading in to userspace\n");
+		    }
+		    else if (!status) {
+		      pr_info("warning: zero bytes read from pipe, jumping to after compression\n");
+		      goto after_comp;
+		    }
+
+		    else {
+		      pr_info("Read %ld bytes from pipe\n", status);
+		    }
+
+		    *uncomp_bytes += status;
+
+		    strm->avail_in = status;
+		    strm->next_in = temp_buf;
+
+		    do {
+		      strm->avail_out = o_pip_sz;
+		      strm->next_out = temp_buf_comp;
+
+		      pr_info("deflate_begin\n");
+		      comp_ret = deflate(strm, Z_NO_FLUSH);
+		      pr_info("deflate_end\n");
+
+		      if (comp_ret == Z_STREAM_ERROR) {
+			pr_info("Error during deflate(), Z_STREAM_ERROR\n");
+		      }
+		      else {
+			pr_info("deflate() was successful for pid %d\n", my_pid);
+		      }
+
+		      have = o_pip_sz - strm->avail_out;
+
+		      if (!have) {
+			pr_info("have == 0, breaking out of the loop\n");
+			break;
+		      }
+
+		      *comp_bytes += have;
+
+
+		      pr_info("send_compressed_begin\n");
+		      ret = xfer_pages_comp(xfer, temp_buf_comp, have);
+		      pr_info("send_compressed_end\n");
+
+		      if (ret) {
+			pr_info("error: xfer_pages_comp returned %d\n", ret);
+			break;
+		      }
+
+		    } while (strm->avail_out == 0);
+
+		    if (strm->avail_in != 0) {
+		      pr_info("Error, got data left in input pipe\n");
+		    }
+
+		  after_comp:
+
+		    pr_info("munmap_begin\n");
+		    if (munmap(temp_buf_comp, o_pip_sz)) {
+		      pr_info("Error, munmap failed\n");
+		    }
+
+		    if (munmap(temp_buf, o_pip_sz)) {
+		      pr_info("Error, munmap failed\n");
+		    }
+		    pr_info("munmap_end\n");
+
+
+		    //n_pip_sz = fcntl(second_pipe[0], F_GETPIPE_SZ, 0);
+
+		    if (dup2(second_pipe[0], curr_ppb->p[0]) == -1) {
+		      pr_info("Could not set new pipe read fd\n");
+		    }
+
+		    if (dup2(second_pipe[1], curr_ppb->p[1]) == -1) {
+		      pr_info("Could not set new pipe write fd\n");
+		    }
+
+		    pr_info("dup2() to set new pipe fds\n");
+
+		    if (close(second_pipe[0])) {
+		      pr_info("Could not close old copy read fd of new pipe\n");
+		    }
+
+		    if (close(second_pipe[1])) {
+		      pr_info("Could not close old copy write fd of new pipe\n");
+		    }
+
+		    pr_info("Closed old fds of second_pipe\n");
+
+
+		    if (add_to(seen_fds, curr_ppb->p[0])) {
+		      pr_info("Could not add pipe fd to seen list\n");
+		    }
+
+		    pr_info("Added pipe fd to seen list\n");
+		  }
+
+		}
+
+		if (!ret) {
+		  page_pipe_reinit(pp);
+		  goto again;
+		}
+
 	}
+
 
 	return ret;
 }
@@ -454,6 +734,42 @@ static int __parasite_dump_pages_seized(struct pstree_item *item,
 	int possible_pid_reuse = 0;
 	bool has_parent;
 	int parent_predump_mode = -1;
+
+	FILE *buf_fd, *buf_fd_comp;
+	void *temp_buf, *temp_buf_comp;
+	int second_pipe[2];
+	int seen_fds[NR_PIPES_PER_CHUNK];
+	struct page_pipe_buf *curr_ppb;
+	//int ret_wr;
+
+	int o_pip_sz;
+	int n_pip_sz;
+	ssize_t status;
+	int my_pid;
+	char file_name[200];
+
+	z_stream strm;
+	int comp_ret;
+	unsigned have;
+	int flush;
+	int nr_pipes_read = 0;
+	int nr_pipes_total = 0;
+
+	unsigned long long uncomp_bytes = 0;
+	unsigned long long comp_bytes = 0;
+
+	strm.zalloc = Z_NULL;
+	strm.zfree = Z_NULL;
+	strm.opaque = Z_NULL;
+	comp_ret = deflateInit2(&strm, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15, 9, Z_DEFAULT_STRATEGY);
+
+	if (comp_ret != Z_OK) {
+	  pr_info("Error calling deflateInit()\n");
+	}
+	else {
+	  pr_info("Suceessfully called deflateInit()\n");
+	}
+
 
 	pr_info("\n");
 	pr_info("Dumping pages (type: %d pid: %d)\n", CR_FD_PAGES, item->pid->real);
@@ -493,7 +809,7 @@ static int __parasite_dump_pages_seized(struct pstree_item *item,
 		 * right here. For pre-dumps the pp will be taken by the
 		 * caller and handled later.
 		 */
-		ret = open_page_xfer(&xfer, CR_FD_PAGEMAP, vpid(item));
+	  ret = open_page_xfer(&xfer, CR_FD_PAGEMAP, vpid(item), 1);
 		if (ret < 0)
 			goto out_pp;
 
@@ -526,7 +842,8 @@ static int __parasite_dump_pages_seized(struct pstree_item *item,
 	list_for_each_entry(vma_area, &vma_area_list->h, list) {
 		ret = generate_vma_iovs(item, vma_area, pp, &xfer, args, ctl,
 					&pmc, has_parent, mdc->pre_dump,
-					parent_predump_mode);
+					parent_predump_mode, &strm,
+					&uncomp_bytes, &comp_bytes);
 		if (ret < 0)
 			goto out_xfer;
 	}
@@ -543,11 +860,203 @@ static int __parasite_dump_pages_seized(struct pstree_item *item,
 	 */
 	if (mdc->pre_dump && opts.pre_dump_mode == PRE_DUMP_READ)
 		ret = 0;
-	else
-		ret = drain_pages(pp, ctl, args);
+	else {
+	  pr_info("drain_pages_begin_dump\n");
+	  ret = drain_pages(pp, ctl, args);
+	  pr_info("drain_pages_end_dump\n");
+	}
 
-	if (!ret && !mdc->pre_dump)
-		ret = xfer_pages(pp, &xfer);
+	if (!ret && !mdc->pre_dump) {
+
+	  pr_info("pagemap_send_begin\n");
+	  ret = xfer_pagemap_comp(pp, &xfer);
+	  pr_info("pagemap_send_end\n");
+
+	  if (ret) {
+	    pr_info("error: outer: xfer_pagemap_comp returned %d\n", ret);
+	  }
+
+
+	  init_pipe_fdlist(seen_fds);
+	  list_for_each_entry(curr_ppb, &pp->bufs, l) {
+	    if (exists_in(seen_fds, curr_ppb->p[0])) {
+	      continue;
+	    }
+
+	    add_to(seen_fds, curr_ppb->p[0]);
+	    nr_pipes_total++;
+	  }
+
+	  init_pipe_fdlist(seen_fds);
+	  list_for_each_entry(curr_ppb, &pp->bufs, l) {
+
+	    if (exists_in(seen_fds, curr_ppb->p[0])) {
+	      continue;
+	    }
+	    nr_pipes_read++;
+
+
+	    if (pipe(second_pipe)) {
+	      pr_info("Could not open new pipe\n");
+	    }
+	    else {
+	      pr_info("Opened a new pipe\n");
+	    }
+
+	    o_pip_sz = fcntl(curr_ppb->p[0], F_GETPIPE_SZ, 0);
+	    n_pip_sz = fcntl(second_pipe[0], F_GETPIPE_SZ, 0);
+
+	    if (o_pip_sz != n_pip_sz) {
+	      n_pip_sz = fcntl(second_pipe[0], F_SETPIPE_SZ, o_pip_sz);
+
+	      if (o_pip_sz != n_pip_sz)
+		pr_info("Pipe resize error: o_pip_sz = %d, n_pip_sz = %d\n", o_pip_sz, n_pip_sz);
+	    }
+
+	    pr_info("Old pipe size: %d, new pipe size: %d\n", o_pip_sz, n_pip_sz);
+
+
+	    if (close(curr_ppb->p[1])) {
+	      pr_info("Could not close write end of old pipe\n");
+	    }
+
+
+	    pr_info("mmap_begin\n");
+	    temp_buf = mmap(NULL, o_pip_sz, PROT_EXEC | PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	    pr_info("mmap_end\n");
+
+	    if (temp_buf == MAP_FAILED) {
+	      pr_info("error: outer: call to mmap failed\n");
+	    }
+	    else {
+	      pr_info("outer: mmap returned: %p\n", temp_buf);
+	    }
+
+	    pr_info("mmap_begin\n");
+	    temp_buf_comp = mmap(NULL, o_pip_sz, PROT_EXEC | PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	    pr_info("mmap_end\n");
+
+	    if (temp_buf_comp == MAP_FAILED) {
+	      pr_info("error: outer: call to second mmap failed\n");
+	    }
+	    else {
+	      pr_info("outer: second mmap returned: %p\n", temp_buf_comp);
+	    }
+
+	    pr_info("pipe_to_criu_begin\n");
+	    status = read(curr_ppb->p[0], temp_buf, o_pip_sz);
+	    pr_info("pipe_to_criu_end\n");
+
+	    if (status == -1) {
+	      pr_info("error: outer: while reading in to userspace\n");
+	    }
+	    else {
+	      pr_info("outer: Read %ld bytes from pipe\n", status);
+	    }
+
+	    uncomp_bytes += status;
+
+	    strm.avail_in = status;
+	    strm.next_in = temp_buf;
+	    flush = (nr_pipes_read == nr_pipes_total) ? Z_FINISH : Z_NO_FLUSH;
+
+            pr_info("outer: flush set to %d. nr_pipes_read = %d, nr_pipes_total = %d, for pid %d\n", flush, nr_pipes_read, nr_pipes_total, my_pid);
+
+	    do {
+	      strm.avail_out = n_pip_sz;
+	      strm.next_out = temp_buf_comp;
+
+	      pr_info("deflate_begin\n");
+	      comp_ret = deflate(&strm, flush);
+	      pr_info("deflate_end\n");
+
+	      if (comp_ret == Z_STREAM_ERROR) {
+		pr_info("Error during deflate(), Z_STREAM_ERROR\n");
+		break;
+	      }
+	      else {
+		pr_info("outer: deflate was successful for pid %d, flush = %d\n", my_pid, flush);
+	      }
+
+	      have = o_pip_sz - strm.avail_out;
+
+
+	      comp_bytes += have;
+
+	      pr_info("send_compressed_begin\n");
+	      ret = xfer_pages_comp(&xfer, temp_buf_comp, have);
+	      pr_info("send_compressed_end\n");
+
+	      if (ret) {
+		pr_info("error: xfer_pages_comp returned %d\n", ret);
+		break;
+	      }
+
+
+	    } while (strm.avail_out == 0);
+
+	    if (strm.avail_in != 0) {
+	      pr_info("Error, got data left in input pipe\n");
+	    }
+
+	    if (flush == Z_FINISH && comp_ret != Z_STREAM_END) {
+	      pr_info("Error, comp_ret is not Z_STREAM_END, is it %d\n", comp_ret);
+	    }
+
+            if (flush == Z_FINISH) {
+	      pr_info("Finished compression for pid %d\n", my_pid);
+	      (void)deflateEnd(&strm);
+            }
+
+
+	    pr_info("munmap_begin\n");
+	    if (munmap(temp_buf_comp, o_pip_sz)) {
+	      pr_info("outer: error: munmap failed\n");
+	    }
+
+	    if (munmap(temp_buf, o_pip_sz)) {
+	      pr_info("outer: error: munmap failed\n");
+	    }
+	    pr_info("munmap_end\n");
+
+
+	    if (dup2(second_pipe[0], curr_ppb->p[0]) == -1) {
+	      pr_info("error: Could not set new pipe read fd\n");
+	      return -1;
+	    }
+
+	    if (dup2(second_pipe[1], curr_ppb->p[1]) == -1) {
+	      pr_info("error: Could not set new pipe write fd\n");
+	      return -1;
+	    }
+
+	    pr_info("dup2() to set new pipe fds\n");
+
+	    if (close(second_pipe[0])) {
+	      pr_info("error: Could not close old copy read fd of new pipe\n");
+	      return -1;
+	    }
+
+	    if (close(second_pipe[1])) {
+	      pr_info("error: Could not close old copy write fd of new pipe\n");
+	      return -1;
+	    }
+
+	    pr_info("Closed old fds of second_pipe\n");
+
+
+	    if (add_to(seen_fds, curr_ppb->p[0])) {
+	      pr_info("Could not add pipe fd to seen list\n");
+	    }
+
+	    pr_info("Added pipe fd to seen list\n");
+
+	  }
+
+
+	}
+
+
 	if (ret)
 		goto out_xfer;
 
@@ -557,13 +1066,15 @@ static int __parasite_dump_pages_seized(struct pstree_item *item,
 	 * Step 4 -- clean up
 	 */
 
+	pr_info("For pid: %d, uncompressed bytes = %f G, compressed bytes = %f G", my_pid, uncomp_bytes / 1000000000.0, comp_bytes / 1000000000.0);
+
 	ret = task_reset_dirty_track(item->pid->real);
 	if (ret)
 		goto out_xfer;
 	exit_code = 0;
 out_xfer:
 	if (!mdc->pre_dump)
-		xfer.close(&xfer);
+	  xfer.close(&xfer, 1);
 out_pp:
 	if (ret || !(mdc->pre_dump || mdc->lazy))
 		destroy_page_pipe(pp);

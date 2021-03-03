@@ -84,6 +84,8 @@
 #include "timens.h"
 #include "img-streamer.h"
 
+#include "zlib/zlib.h"
+
 /*
  * Architectures can overwrite this function to restore register sets that
  * are not covered by ptrace_set/get_regs().
@@ -1484,6 +1486,18 @@ static int cr_pre_dump_finish(int status)
 	InventoryEntry he = INVENTORY_ENTRY__INIT;
 	struct pstree_item *item;
 	int ret;
+	z_stream strm;
+	int comp_ret;
+	unsigned have;
+	int flush;
+
+	unsigned long long uncomp_bytes = 0;
+	unsigned long long comp_bytes = 0;
+
+	strm.zalloc = Z_NULL;
+	strm.zfree = Z_NULL;
+	strm.opaque = Z_NULL;
+
 
 	/*
 	 * Restore registers for tasks only. The threads have not been
@@ -1515,12 +1529,18 @@ static int cr_pre_dump_finish(int status)
 		struct page_pipe *mem_pp;
 		struct page_xfer xfer;
 
+		void *temp_buf, *temp_buf_comp;
+		struct page_pipe_buf *curr_ppb;
+
+		unsigned long buf_len;
+		int pip_sz;
+
 		if (!ctl)
 			continue;
 
 		pr_info("\tPre-dumping %d\n", vpid(item));
 		timing_start(TIME_MEMWRITE);
-		ret = open_page_xfer(&xfer, CR_FD_PAGEMAP, vpid(item));
+		ret = open_page_xfer(&xfer, CR_FD_PAGEMAP, vpid(item), 1);
 		if (ret < 0)
 			goto err;
 
@@ -1531,10 +1551,167 @@ static int cr_pre_dump_finish(int status)
 			ret = page_xfer_predump_pages(item->pid->real,
 							&xfer, mem_pp);
 		} else {
-			ret = page_xfer_dump_pages(&xfer, mem_pp);
+
+
+		  comp_ret = deflateInit2(&strm, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15, 9, Z_DEFAULT_STRATEGY);
+
+		  if (comp_ret != Z_OK) {
+		    pr_info("Error calling deflateInit()\n");
+		  }
+		  else {
+		    pr_info("Suceessfully called deflateInit()\n");
+		  }
+
+		  pr_info("pagemap_send_begin\n");
+		  ret = xfer_pagemap_comp(mem_pp, &xfer);
+		  pr_info("pagemap_send_end\n");
+
+		  pip_sz = 1048576; //fcntl(curr_ppb->[0], F_GETPIPE_SZ, 0);
+
+		  list_for_each_entry(curr_ppb, &mem_pp->bufs, l) {
+
+		    buf_len = curr_ppb->pages_in * PAGE_SIZE;
+
+		    pr_info("mmap_begin\n");
+		    temp_buf = mmap(NULL, buf_len, PROT_EXEC | PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		    pr_info("mmap_end\n");
+
+		    if (close(curr_ppb->p[1])) {
+		      pr_info("Alak error: Could not close write end of pipe\n");
+		    }
+
+		    pr_info("pipe_to_criu_begin\n");
+		    status = read(curr_ppb->p[0], temp_buf, buf_len);
+		    pr_info("pipe_to_criu_end\n");
+
+		    if (status == -1) {
+		      pr_info("error: outer: while reading in to userspace\n");
+		    }
+		    else {
+		      pr_info("outer: Read %ld bytes from pipe\n", status);
+		    }
+
+		    uncomp_bytes += status;
+
+		    pr_info("mmap_begin\n");
+		    temp_buf_comp = mmap(NULL, pip_sz, PROT_EXEC | PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		    pr_info("mmap_end\n");
+
+		    if (temp_buf_comp == MAP_FAILED) {
+		      pr_info("error: outer: call to second mmap failed\n");
+		    }
+		    else {
+		      pr_info("outer: second mmap returned: %p\n", temp_buf_comp);
+		    }
+
+		    strm.avail_in = status;
+		    strm.next_in = temp_buf;
+		    flush = Z_NO_FLUSH;
+
+		    do {
+		      strm.avail_out = pip_sz;
+		      strm.next_out = temp_buf_comp;
+
+		      pr_info("deflate_begin\n");
+		      comp_ret = deflate(&strm, flush);
+		      pr_info("deflate_end\n");
+
+		      if (comp_ret == Z_STREAM_ERROR) {
+			pr_info("Error during deflate(), Z_STREAM_ERROR\n");
+			break;
+		      }
+
+		      have = pip_sz - strm.avail_out;
+
+		      comp_bytes += have;
+
+		      pr_info("send_compressed_begin\n");
+		      ret = xfer_pages_comp(&xfer, temp_buf_comp, have);
+		      pr_info("send_compressed_end\n");
+
+		      if (ret) {
+			pr_info("error: xfer_pages_comp returned %d\n", ret);
+			break;
+		      }
+
+		    } while (strm.avail_out == 0);
+
+		    if (strm.avail_in != 0) {
+		      pr_info("Error, got data left in input pipe\n");
+		    }
+
+
+		    pr_info("munmap_begin\n");
+		    if (munmap(temp_buf_comp, pip_sz)) {
+		      pr_info("outer: error: munmap failed\n");
+		    }
+
+		    if (munmap(temp_buf, buf_len)) {
+		      pr_info("outer: error: munmap failed\n");
+		    }
+		    pr_info("munmap_end\n");
+
+
+		  }
+
+		  pr_info("mmap_begin\n");
+		  temp_buf_comp = mmap(NULL, pip_sz, PROT_EXEC | PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		  pr_info("mmap_end\n");
+
+		  if (temp_buf_comp == MAP_FAILED) {
+		    pr_info("error: outer: call to second mmap failed\n");
+		  }
+		  else {
+		    pr_info("outer: second mmap returned: %p\n", temp_buf_comp);
+		  }
+
+		  do {
+		    strm.avail_out = pip_sz;
+		    strm.next_out = temp_buf_comp;
+
+		    pr_info("deflate_begin\n");
+		    comp_ret = deflate(&strm, Z_FINISH);
+		    pr_info("deflate_end\n");
+
+		    if (comp_ret == Z_STREAM_ERROR) {
+		      pr_info("Error during deflate(), Z_STREAM_ERROR\n");
+		      break;
+		    }
+
+		    have = pip_sz - strm.avail_out;
+
+		    comp_bytes += have;
+
+		    pr_info("send_compressed_begin\n");
+		    ret = xfer_pages_comp(&xfer, temp_buf_comp, have);
+		    pr_info("send_compressed_end\n");
+
+		    if (ret) {
+		      pr_info("error: xfer_pages_comp returned %d\n", ret);
+		      break;
+		    }
+
+
+		  } while (strm.avail_out == 0);
+
+		  if (comp_ret != Z_STREAM_END) {
+		    pr_info("Error, comp_ret is not Z_STREAM_END, is it %d\n", comp_ret);
+		    return 1;
+		  }
+
+		  (void)deflateEnd(&strm);
+
+		  pr_info("munmap_begin\n");
+		  if (munmap(temp_buf_comp, pip_sz)) {
+		    pr_info("outer: error: munmap failed\n");
+		  }
+		  pr_info("munmap_end\n");
+		  //ret = page_xfer_dump_pages(&xfer, mem_pp);
 		}
 
-		xfer.close(&xfer);
+		pr_info("For pid: %d, uncomp_bytes = %f G, comp_bytes = %f G", -1, uncomp_bytes / 1000000000.0, comp_bytes / 1000000000.0);
+
+		xfer.close(&xfer, 0);
 
 		if (ret)
 			goto err;
