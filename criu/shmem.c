@@ -868,9 +868,12 @@ int dump_one_sysv_shmem(void *addr, unsigned long size, unsigned long shmid)
 
 int cr_dump_shmem(void)
 {
+
+
 	int ret = 0, i;
 	struct shmem_info *si;
 
+        pr_info("dump_shared_mem_begin\n");
 	for_each_shmem(i, si) {
 		if (si->pid == SYSVIPC_SHMEM_PID)
 			continue;
@@ -879,5 +882,6 @@ int cr_dump_shmem(void)
 			goto out;
 	}
 out:
+	pr_info("dump_shared_mem_end\n");
 	return ret;
 }

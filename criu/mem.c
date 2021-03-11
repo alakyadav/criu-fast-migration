@@ -422,11 +422,16 @@ static int generate_vma_iovs(struct pstree_item *item, struct vma_area *vma,
 		return add_shmem_area(item->pid->real, vma->e, map);
 
 again:
+	pr_info("generate_pagemap_begin\n");
 	ret = generate_iovs(item,vma, pp, map, &off, has_parent);
+	pr_info("generate_pagemap_end\n");
 	if (ret == -EAGAIN) {
 		BUG_ON(!(pp->flags & PP_CHUNK_MODE));
 
+		pr_info("drain_pages_begin_dump\n");
 		ret = drain_pages(pp, ctl, args);
+		pr_info("drain_pages_end_dump\n");
+
 		if (!ret)
 			ret = xfer_pages(pp, xfer);
 		if (!ret) {
@@ -523,6 +528,7 @@ static int __parasite_dump_pages_seized(struct pstree_item *item,
 	if(mdc->parent_ie)
 		parent_predump_mode = mdc->parent_ie->pre_dump_mode;
 
+
 	list_for_each_entry(vma_area, &vma_area_list->h, list) {
 		ret = generate_vma_iovs(item, vma_area, pp, &xfer, args, ctl,
 					&pmc, has_parent, mdc->pre_dump,
@@ -530,6 +536,7 @@ static int __parasite_dump_pages_seized(struct pstree_item *item,
 		if (ret < 0)
 			goto out_xfer;
 	}
+
 
 	if (mdc->lazy)
 		memcpy(pargs_iovs(args), pp->iovs,
@@ -544,10 +551,16 @@ static int __parasite_dump_pages_seized(struct pstree_item *item,
 	if (mdc->pre_dump && opts.pre_dump_mode == PRE_DUMP_READ)
 		ret = 0;
 	else
-		ret = drain_pages(pp, ctl, args);
+	  {
+	    pr_info("drain_pages_begin_dump\n");
+	    ret = drain_pages(pp, ctl, args);
+	    pr_info("drain_pages_end_dump\n");
+	  }
+
 
 	if (!ret && !mdc->pre_dump)
 		ret = xfer_pages(pp, &xfer);
+
 	if (ret)
 		goto out_xfer;
 

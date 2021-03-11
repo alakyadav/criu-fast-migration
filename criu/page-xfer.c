@@ -26,6 +26,7 @@
 #include "rst_info.h"
 #include "stats.h"
 #include "tls.h"
+#include "mem.h"
 
 static int page_server_sk = -1;
 
@@ -898,6 +899,7 @@ int page_xfer_dump_pages(struct page_xfer *xfer, struct page_pipe *pp)
 			struct iovec iov = ppb->iov[i];
 			u32 flags;
 
+			pr_info("pagemap_send_begin\n");
 			ret = dump_holes(xfer, pp, &cur_hole, iov.iov_base);
 			if (ret)
 				return ret;
@@ -911,13 +913,22 @@ int page_xfer_dump_pages(struct page_xfer *xfer, struct page_pipe *pp)
 
 			if (xfer->write_pagemap(xfer, &iov, flags))
 				return -1;
+			pr_info("pagemap_send_end\n");
+
+			pr_info("send_compressed_begin\n");
 			if ((flags & PE_PRESENT) && xfer->write_pages(xfer,
 						ppb->p[0], iov.iov_len))
 				return -1;
+
+			uncomp_bytes += iov.iov_len;
+			pr_info("send_compressed_end\n");
 		}
 	}
 
-	return dump_holes(xfer, pp, &cur_hole, NULL);
+	pr_info("pagemap_send_begin\n");
+	ret = dump_holes(xfer, pp, &cur_hole, NULL);
+	pr_info("pagemap_send_end\n");
+	return ret;
 }
 
 /*

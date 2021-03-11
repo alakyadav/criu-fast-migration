@@ -1546,6 +1546,7 @@ static int cr_pre_dump_finish(int status)
 			pr_err("Can't cure local: something happened with mapping?\n");
 	}
 
+	pr_info("uncmp_bytes(MB) %llu comp_bytes(MB) %llu comp_ratio %f\n", uncomp_bytes/1000000, uncomp_bytes/1000000, 1.0);
 	free_pstree(root_item);
 	seccomp_free_entries();
 
@@ -1876,6 +1877,8 @@ int cr_dump_tasks(pid_t pid)
 		if (dump_one_task(item, parent_ie))
 			goto err;
 	}
+
+	pr_info("uncmp_bytes(MB) %llu comp_bytes(MB) %llu comp_ratio %f\n", uncomp_bytes/1000000, uncomp_bytes/1000000, 1.0);
 
 	if (parent_ie) {
 		inventory_entry__free_unpacked(parent_ie, NULL);

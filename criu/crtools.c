@@ -47,6 +47,10 @@
 #include "setproctitle.h"
 #include "sysctl.h"
 
+#include "mem.h"
+
+unsigned long long uncomp_bytes = 0;
+
 void flush_early_log_to_stderr(void) __attribute__((destructor));
 
 void flush_early_log_to_stderr(void)
