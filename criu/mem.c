@@ -34,6 +34,45 @@
 #include "protobuf.h"
 #include "images/pagemap.pb-c.h"
 
+#include "zlib/zlib.h"
+#include <lz4frame.h>
+#include <string.h>
+//#include "glob_vars.h"
+
+int exists_in(int *seen_fds, int fd) {
+  for (int i = 0; i < NR_PIPES_PER_CHUNK; i++) {
+    if (seen_fds[i] == fd)
+      return 1;
+  }
+  return 0; 
+}
+
+int add_to(int *seen_fds, int fd) {
+  for (int i = 0; i < NR_PIPES_PER_CHUNK; i++) {
+    if (seen_fds[i] == -1) {
+      seen_fds[i] = fd;
+      return 0;
+    } 
+  }
+  return -1;
+}
+
+void init_pipe_fdlist(int *seen_fds) {
+  for (int i = 0; i < NR_PIPES_PER_CHUNK; i++) {
+    seen_fds[i] = -1;
+  }
+}
+
+int count_filled_entries(int *seen_fds) {
+  int count = 0;
+  for (int i = 0; i < NR_PIPES_PER_CHUNK; i++) {
+    if (seen_fds[i] != -1) {
+      count++;
+    }
+  }
+  return count;
+}
+
 static int task_reset_dirty_track(int pid)
 {
 	int ret;
@@ -307,6 +346,37 @@ static int xfer_pages(struct page_pipe *pp, struct page_xfer *xfer)
 	return ret;
 }
 
+int xfer_pages_comp(struct page_xfer *xfer, void *buf, unsigned have)
+{
+	int ret;
+
+	/*
+	 * Step 3 -- write pages into image (or delay writing for
+	 *           pre-dump action (see pre_dump_one_task)
+	 */
+	timing_start(TIME_MEMWRITE);
+	ret = page_xfer_dump_pages_comp(xfer, buf, have);
+	timing_stop(TIME_MEMWRITE);
+
+	return ret;
+}
+
+int xfer_pagemap_comp(struct page_pipe *pp, struct page_xfer *xfer)
+{
+	int ret;
+
+	/*
+	 * Step 3 -- write pages into image (or delay writing for
+	 *           pre-dump action (see pre_dump_one_task)
+	 */
+	//timing_start(TIME_MEMWRITE);
+	ret = page_xfer_dump_pagemap_comp(xfer, pp);
+	//timing_stop(TIME_MEMWRITE);
+
+
+	return ret;
+}
+
 static int detect_pid_reuse(struct pstree_item *item,
 			    struct proc_pid_stat* pps,
 			    InventoryEntry *parent_ie)
@@ -347,17 +417,36 @@ static int detect_pid_reuse(struct pstree_item *item,
 	return 0;
 }
 
+
 static int generate_vma_iovs(struct pstree_item *item, struct vma_area *vma,
 			     struct page_pipe *pp, struct page_xfer *xfer,
 			     struct parasite_dump_pages_args *args,
 			     struct parasite_ctl *ctl, pmc_t *pmc,
 			     bool has_parent, bool pre_dump,
-			     int parent_predump_mode)
+			     int parent_predump_mode,
+			     LZ4F_compressionContext_t *lz4ctx,
+			     LZ4F_preferences_t kPrefs
+			     )
 {
 	u64 off = 0;
 	u64 *map;
 	int ret;
 
+	FILE *buf_fd, *buf_fd_comp;
+	void *temp_buf, *temp_buf_comp, *temp_buf_comp2;
+	int second_pipe[2];
+	int seen_fds[NR_PIPES_PER_CHUNK];
+	struct page_pipe_buf *curr_ppb;
+
+	int o_pip_sz;
+	int n_pip_sz;
+	int lz4_pip_sz;
+	ssize_t status;
+	int my_pid;
+	char file_name[200];
+
+	unsigned have;
+	int comp_ret;
 	if (!vma_area_is_private(vma, kdat.task_size) &&
 				!vma_area_is(vma, VMA_ANON_SHARED))
 		return 0;
@@ -421,19 +510,196 @@ static int generate_vma_iovs(struct pstree_item *item, struct vma_area *vma,
 	if (vma_area_is(vma, VMA_ANON_SHARED))
 		return add_shmem_area(item->pid->real, vma->e, map);
 
+
+	my_pid = item->pid->ns->virt;
+
+	//buf_fd = fopen(file_name, "ab+");
+
+
+	//buf_fd_comp = fopen(file_name, "ab+");
+
 again:
+	pr_info("generate_pagemap_begin\n");
 	ret = generate_iovs(item,vma, pp, map, &off, has_parent);
+	pr_info("generate_pagemap_end\n");
+
 	if (ret == -EAGAIN) {
 		BUG_ON(!(pp->flags & PP_CHUNK_MODE));
 
+		pr_info("drain_pages_begin_dump\n");
 		ret = drain_pages(pp, ctl, args);
-		if (!ret)
-			ret = xfer_pages(pp, xfer);
+		pr_info("drain_pages_end_dump\n");
+
 		if (!ret) {
-			page_pipe_reinit(pp);
-			goto again;
+
+		  pr_info("pagemap_send_begin\n");
+		  ret = xfer_pagemap_comp(pp, xfer);
+		  pr_info("pagemap_send_end\n");
+
+		  if (ret) {
+		    pr_info("error:  xfer_pagemap_comp returned %d\n", ret);
+		  }
 		}
+
+
+		init_pipe_fdlist(seen_fds);
+		list_for_each_entry(curr_ppb, &pp->bufs, l) {
+
+
+		  if (exists_in(seen_fds, curr_ppb->p[0])) {
+
+		    continue;
+		  }
+
+
+		  if (pipe(second_pipe)) {
+		    pr_info("Could not open new pipe\n");
+		  }
+
+
+		  o_pip_sz = fcntl(curr_ppb->p[0], F_GETPIPE_SZ, 0);
+
+		  n_pip_sz = fcntl(second_pipe[0], F_GETPIPE_SZ, 0);
+
+		  if (o_pip_sz != n_pip_sz) {
+		    n_pip_sz = fcntl(second_pipe[0], F_SETPIPE_SZ, o_pip_sz);
+		    if (o_pip_sz != n_pip_sz)
+		      pr_info("Pipe resize error: o_pip_sz = %d, n_pip_sz = %d\n", o_pip_sz, n_pip_sz);
+		  }
+
+		  if (o_pip_sz < LZ4F_compressBound(o_pip_sz, &kPrefs) || o_pip_sz < LZ4F_HEADER_SIZE_MAX) {
+
+		  }
+
+		  lz4_pip_sz = LZ4F_compressBound(o_pip_sz, &kPrefs);
+
+
+		  if (close(curr_ppb->p[1])) {
+
+		  }
+
+
+		  if (!ret) {
+
+
+		    pr_info("mmap_begin\n");
+		    temp_buf = mmap(NULL, o_pip_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE |  MAP_ANONYMOUS, -1, 0);
+		    pr_info("mmap_end\n");
+
+		    if (temp_buf == MAP_FAILED) {
+		      pr_info("Error call to mmap failed: %s\n", strerror(errno));
+		    }
+
+
+		    pr_info("mmap_begin\n");
+		    temp_buf_comp2 = mmap(NULL, lz4_pip_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		    pr_info("mmap_end\n");
+
+		    if (temp_buf_comp2 == MAP_FAILED) {
+		      pr_info("Error call to third mmap failed\n");
+		    }
+
+
+		    pr_info("pipe_to_criu_begin\n");
+		    status = read(curr_ppb->p[0], temp_buf, o_pip_sz);
+		    pr_info("pipe_to_criu_end\n");
+
+		    if (status == -1) {
+		      pr_info("Error while reading in to userspace\n");
+		    }
+		    else if (!status) {
+
+		      goto after_comp;
+		    }
+
+
+		    uncomp_bytes += status;
+
+
+		    pr_info("deflate_begin\n");
+		    size_t const compressedSize = LZ4F_compressUpdate(*lz4ctx,
+								      temp_buf_comp2, lz4_pip_sz,
+								      temp_buf, status,
+								      NULL);
+		    pr_info("deflate_end\n");
+
+		    if (LZ4F_isError(compressedSize)) {
+		      pr_info("error in LZ4 compression, compressedSize = %d\n", compressedSize);
+		    }
+
+
+		    if (compressedSize) {
+
+
+		      pr_info("send_compressed_begin\n");
+		      ret = xfer_pages_comp(xfer, temp_buf_comp2, compressedSize);
+		      pr_info("send_compressed_end\n");
+
+
+		      comp_bytes += compressedSize;
+
+		      if (ret) {
+			pr_info("outer: error while xfering compressed data\n");
+		      }
+
+		    }
+		    /*
+		    else {
+		      pr_info("compressedSize = %d\n", compressedSize);
+		    }
+		    */
+
+
+		  after_comp:
+
+		    pr_info("munmap_begin\n");
+
+		    if (munmap(temp_buf, o_pip_sz)) {
+		      pr_info("Error, munmap failed\n");
+		    }
+
+		    if (munmap(temp_buf_comp2, lz4_pip_sz)) {
+		      pr_info("Error, munmap failed\n");
+		    }
+		    pr_info("munmap_end\n");
+
+
+		    //n_pip_sz = fcntl(second_pipe[0], F_GETPIPE_SZ, 0);
+
+		    if (dup2(second_pipe[0], curr_ppb->p[0]) == -1) {
+		      pr_info("Could not set new pipe read fd\n");
+		    }
+
+		    if (dup2(second_pipe[1], curr_ppb->p[1]) == -1) {
+		      pr_info("Could not set new pipe write fd\n");
+		    }
+
+
+		    if (close(second_pipe[0])) {
+		      pr_info("Could not close old copy read fd of new pipe\n");
+		    }
+
+		    if (close(second_pipe[1])) {
+		      pr_info("Could not close old copy write fd of new pipe\n");
+		    }
+
+
+		    if (add_to(seen_fds, curr_ppb->p[0])) {
+		      pr_info("Could not add pipe fd to seen list\n");
+		    }
+
+
+		  }
+
+		}
+
+		if (!ret) {
+		  page_pipe_reinit(pp);
+		  goto again;
+		}
+
 	}
+
 
 	return ret;
 }
@@ -454,6 +720,49 @@ static int __parasite_dump_pages_seized(struct pstree_item *item,
 	int possible_pid_reuse = 0;
 	bool has_parent;
 	int parent_predump_mode = -1;
+
+	FILE *buf_fd, *buf_fd_comp;
+	void *temp_buf, *temp_buf_comp, *temp_buf_comp2;
+	int second_pipe[2];
+	int seen_fds[NR_PIPES_PER_CHUNK];
+	struct page_pipe_buf *curr_ppb;
+	//int ret_wr;
+
+	int o_pip_sz;
+	int n_pip_sz;
+	int lz4_pip_sz;
+	ssize_t status;
+	int my_pid;
+	char file_name[200];
+
+
+	LZ4F_compressionContext_t lz4ctx;
+
+	int comp_ret;
+	unsigned have;
+	int flush;
+	int nr_pipes_read = 0;
+	int nr_pipes_total = 0;
+
+
+	/* https://github.com/lz4/lz4/blob/dev/examples/frameCompress.c */
+	const LZ4F_preferences_t kPrefs = {
+						  { LZ4F_max256KB, LZ4F_blockLinked, LZ4F_noContentChecksum, LZ4F_frame,
+						    0 /* unknown content size */, 0 /* no dictID */ , LZ4F_noBlockChecksum },
+						  0,   /* compression level; 0 == default */
+						  0,   /* autoflush */
+						  0,   /* favor decompression speed */
+						  { 0, 0, 0 },  /* reserved, must be set to 0 */
+	};
+
+
+	size_t const ctxCreation = LZ4F_createCompressionContext(&lz4ctx, LZ4F_VERSION);
+
+
+	if (LZ4F_isError(ctxCreation)) {
+	  pr_info("error: LZ4 initialization failed\n");
+	}
+
 
 	pr_info("\n");
 	pr_info("Dumping pages (type: %d pid: %d)\n", CR_FD_PAGES, item->pid->real);
@@ -493,7 +802,7 @@ static int __parasite_dump_pages_seized(struct pstree_item *item,
 		 * right here. For pre-dumps the pp will be taken by the
 		 * caller and handled later.
 		 */
-		ret = open_page_xfer(&xfer, CR_FD_PAGEMAP, vpid(item));
+	  ret = open_page_xfer(&xfer, CR_FD_PAGEMAP, vpid(item), 1);
 		if (ret < 0)
 			goto out_pp;
 
@@ -515,6 +824,44 @@ static int __parasite_dump_pages_seized(struct pstree_item *item,
 	}
 
 
+	if (!mdc->pre_dump) {
+
+	  /*
+	   * Step 0: Create and send frame header
+	   */
+	  pr_info("mmap_begin\n");
+	  temp_buf_comp2 = mmap(NULL, LZ4F_HEADER_SIZE_MAX, PROT_EXEC | PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	  pr_info("mmap_end\n");
+
+	  if (temp_buf_comp2 == MAP_FAILED) {
+	    pr_info("error: outer: call to third mmap failed\n");
+	  }
+
+
+	  pr_info("deflate_begin\n");
+	  /* write frame header */
+	  size_t const headerSize = LZ4F_compressBegin(lz4ctx, temp_buf_comp2, LZ4F_HEADER_SIZE_MAX, &kPrefs);
+	  pr_info("deflate_end\n");
+	  if (LZ4F_isError(headerSize)) {
+	    printf("error: header writing failed\n");
+	  }
+
+
+	  //buf_fd_comp = fopen(file_name, "ab+");
+	  comp_bytes += headerSize;
+
+	  pr_info("send_compressed_begin\n");
+	  ret = xfer_pages_comp(&xfer, temp_buf_comp2, headerSize);
+	  pr_info("send_compressed_end\n");
+
+	  pr_info("munmap_begin\n");
+	  if (munmap(temp_buf_comp2, LZ4F_HEADER_SIZE_MAX)) {
+	    pr_info("outer: error: munmap failed\n");
+	  }
+	  pr_info("munmap_end\n");
+	}
+
+
 	/*
 	 * Step 1 -- generate the pagemap
 	 */
@@ -526,7 +873,9 @@ static int __parasite_dump_pages_seized(struct pstree_item *item,
 	list_for_each_entry(vma_area, &vma_area_list->h, list) {
 		ret = generate_vma_iovs(item, vma_area, pp, &xfer, args, ctl,
 					&pmc, has_parent, mdc->pre_dump,
-					parent_predump_mode);
+					parent_predump_mode,
+				        &lz4ctx,
+					kPrefs);
 		if (ret < 0)
 			goto out_xfer;
 	}
@@ -543,11 +892,217 @@ static int __parasite_dump_pages_seized(struct pstree_item *item,
 	 */
 	if (mdc->pre_dump && opts.pre_dump_mode == PRE_DUMP_READ)
 		ret = 0;
-	else
-		ret = drain_pages(pp, ctl, args);
+	else {
+	  pr_info("drain_pages_begin_dump\n");
+	  ret = drain_pages(pp, ctl, args);
+	  pr_info("drain_pages_end_dump\n");
+	}
 
-	if (!ret && !mdc->pre_dump)
-		ret = xfer_pages(pp, &xfer);
+	if (!ret && !mdc->pre_dump) {
+
+	  pr_info("pagemap_send_begin\n");
+	  ret = xfer_pagemap_comp(pp, &xfer);
+	  pr_info("pagemap_send_end\n");
+
+	  if (ret) {
+	    pr_info("error: outer: xfer_pagemap_comp returned %d\n", ret);
+	  }
+
+
+	  //buf_fd_comp = fopen(file_name, "ab+");
+
+
+	  init_pipe_fdlist(seen_fds);
+	  list_for_each_entry(curr_ppb, &pp->bufs, l) {
+	    if (exists_in(seen_fds, curr_ppb->p[0])) {
+	      continue;
+	    }
+
+	    add_to(seen_fds, curr_ppb->p[0]);
+	    nr_pipes_total++;
+	  }
+
+	  init_pipe_fdlist(seen_fds);
+	  list_for_each_entry(curr_ppb, &pp->bufs, l) {
+
+	    if (exists_in(seen_fds, curr_ppb->p[0])) {
+	      continue;
+	    }
+	    nr_pipes_read++;
+
+
+	    if (pipe(second_pipe)) {
+	      pr_info("Could not open new pipe\n");
+	    }
+
+
+	    o_pip_sz = fcntl(curr_ppb->p[0], F_GETPIPE_SZ, 0);
+	    n_pip_sz = fcntl(second_pipe[0], F_GETPIPE_SZ, 0);
+
+	    if (o_pip_sz != n_pip_sz) {
+	      n_pip_sz = fcntl(second_pipe[0], F_SETPIPE_SZ, o_pip_sz);
+
+	      if (o_pip_sz != n_pip_sz)
+		pr_info("Pipe resize error: o_pip_sz = %d, n_pip_sz = %d\n", o_pip_sz, n_pip_sz);
+	    }
+
+
+	    lz4_pip_sz = LZ4F_compressBound(o_pip_sz, &kPrefs);
+
+
+	    if (close(curr_ppb->p[1])) {
+
+	    }
+
+
+	    pr_info("mmap_begin\n");
+	    temp_buf = mmap(NULL, o_pip_sz, PROT_EXEC | PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	    pr_info("mmap_end\n");
+
+	    if (temp_buf == MAP_FAILED) {
+	      pr_info("error: outer: call to mmap failed\n");
+	    }
+
+
+	    pr_info("mmap_begin\n");
+	    temp_buf_comp2 = mmap(NULL, lz4_pip_sz, PROT_EXEC | PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	    pr_info("mmap_end\n");
+
+	    if (temp_buf_comp2 == MAP_FAILED) {
+	      pr_info("error: outer: call to third mmap failed\n");
+	    }
+
+
+	    pr_info("pipe_to_criu_begin\n");
+	    status = read(curr_ppb->p[0], temp_buf, o_pip_sz);
+	    pr_info("pipe_to_criu_end\n");
+
+	    if (status == -1) {
+	      pr_info("error: outer: while reading in to userspace\n");
+	    }
+
+
+	    uncomp_bytes += status;
+
+	    //flush = (nr_pipes_read == nr_pipes_total) ? Z_FINISH : Z_NO_FLUSH;
+
+
+	    /*
+	     * LZ4 compression
+	     */
+	    pr_info("deflate_begin\n");
+	    size_t const compressedSize = LZ4F_compressUpdate(lz4ctx,
+							      temp_buf_comp2, lz4_pip_sz,
+							      temp_buf, status,
+							      NULL);
+	    pr_info("deflate_end\n");
+
+	    if (LZ4F_isError(compressedSize)) {
+	      pr_info("outer: error in LZ4 compression,compressedsize =  %d\n", compressedSize);
+	    }
+
+
+	    if (compressedSize) {
+
+	      pr_info("send_compressed_begin\n");
+	      ret = xfer_pages_comp(&xfer, temp_buf_comp2, compressedSize);
+	      pr_info("send_compressed_end\n");
+
+	      comp_bytes += compressedSize;
+
+
+	      if (ret) {
+		pr_info("outer: error while xfering compressed data\n");
+	      }
+
+	    }
+
+
+	    pr_info("munmap_begin\n");
+
+	    if (munmap(temp_buf, o_pip_sz)) {
+	      pr_info("outer: error: munmap failed\n");
+	    }
+
+
+	    if (munmap(temp_buf_comp2, lz4_pip_sz)) {
+	      pr_info("outer: error: munmap failed\n");
+	    }
+
+
+	    pr_info("munmap_end\n");
+
+
+	    if (dup2(second_pipe[0], curr_ppb->p[0]) == -1) {
+	      pr_info("error: Could not set new pipe read fd\n");
+	      return -1;
+	    }
+
+	    if (dup2(second_pipe[1], curr_ppb->p[1]) == -1) {
+	      pr_info("error: Could not set new pipe write fd\n");
+	      return -1;
+	    }
+
+
+	    if (close(second_pipe[0])) {
+	      pr_info("error: Could not close old copy read fd of new pipe\n");
+	      return -1;
+	    }
+
+	    if (close(second_pipe[1])) {
+	      pr_info("error: Could not close old copy write fd of new pipe\n");
+	      return -1;
+	    }
+
+
+	    if (add_to(seen_fds, curr_ppb->p[0])) {
+	      pr_info("Could not add pipe fd to seen list\n");
+	    }
+
+
+	  }
+
+
+	  pr_info("mmap_begin\n");
+	  temp_buf_comp2 = mmap(NULL, lz4_pip_sz, PROT_EXEC | PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	  pr_info("mmap_end\n");
+
+	    if (temp_buf_comp2 == MAP_FAILED) {
+	      pr_info("error: outer: call to third mmap failed\n");
+	    }
+
+
+	    {
+	      pr_info("deflate_begin\n");
+	      size_t const compressedSize = LZ4F_compressEnd(lz4ctx,
+							     temp_buf_comp2, lz4_pip_sz,
+							     NULL);
+	      pr_info("deflate_end\n");
+
+	      if (LZ4F_isError(compressedSize)) {
+		pr_info("error: could not write compress footer\n");
+	      }
+
+	      pr_info("send_compressed_begin\n");
+	      ret = xfer_pages_comp(&xfer, temp_buf_comp2, compressedSize);
+	      pr_info("send_compressed_end\n");
+
+	      comp_bytes += compressedSize;
+
+	      if (ret) {
+		pr_info("outer: error while writing footer to socket\n");
+	      }
+	    }
+
+
+	  LZ4F_freeCompressionContext(lz4ctx);
+
+	  munmap(temp_buf_comp2, lz4_pip_sz);
+
+
+	}
+
+
 	if (ret)
 		goto out_xfer;
 
@@ -557,13 +1112,14 @@ static int __parasite_dump_pages_seized(struct pstree_item *item,
 	 * Step 4 -- clean up
 	 */
 
+
 	ret = task_reset_dirty_track(item->pid->real);
 	if (ret)
 		goto out_xfer;
 	exit_code = 0;
 out_xfer:
 	if (!mdc->pre_dump)
-		xfer.close(&xfer);
+	  xfer.close(&xfer, 1);
 out_pp:
 	if (ret || !(mdc->pre_dump || mdc->lazy))
 		destroy_page_pipe(pp);

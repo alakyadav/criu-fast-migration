@@ -47,6 +47,11 @@
 #include "setproctitle.h"
 #include "sysctl.h"
 
+#include "mem.h"
+
+unsigned long long uncomp_bytes = 0;
+unsigned long long comp_bytes = 0;
+
 void flush_early_log_to_stderr(void) __attribute__((destructor));
 
 void flush_early_log_to_stderr(void)
@@ -75,6 +80,7 @@ int main(int argc, char *argv[], char *envp[])
 	bool has_exec_cmd = false;
 	bool has_sub_command;
 	int state = PARSING_GLOBAL_CONF;
+
 
 	BUILD_BUG_ON(CTL_32 != SYSCTL_TYPE__CTL_32);
 	BUILD_BUG_ON(__CTL_STR != SYSCTL_TYPE__CTL_STR);

@@ -27,6 +27,9 @@
 #include "stats.h"
 #include "tls.h"
 
+#include "zlib/zlib.h"
+#include <lz4frame.h>
+
 static int page_server_sk = -1;
 
 struct page_server_iov {
@@ -34,6 +37,7 @@ struct page_server_iov {
 	u32	nr_pages;
 	u64	vaddr;
 	u64	dst_id;
+  u8     comp;
 };
 
 static void psi2iovec(struct page_server_iov *ps, struct iovec *iov)
@@ -49,6 +53,9 @@ static void psi2iovec(struct page_server_iov *ps, struct iovec *iov)
 #define PS_IOV_PARENT	5
 #define PS_IOV_ADD_F	6
 #define PS_IOV_GET	7
+#define PS_IOV_COMP     8
+#define PS_PIPE_SZ      9
+#define PS_END_COMP     10
 
 #define PS_IOV_FLUSH		0x1023
 #define PS_IOV_FLUSH_N_CLOSE	0x1024
@@ -202,17 +209,54 @@ static int write_pagemap_to_server(struct page_xfer *xfer, struct iovec *iov, u3
 	return send_psi(xfer->sk, &pi);
 }
 
-static void close_server_xfer(struct page_xfer *xfer)
+static int write_pagemap_to_server_comp(struct page_xfer *xfer, struct iovec *iov, u32 flags)
 {
+	struct page_server_iov pi = {
+		.cmd = encode_ps_cmd(PS_IOV_COMP, flags),
+		.nr_pages = iov->iov_len / PAGE_SIZE,
+		.vaddr = encode_pointer(iov->iov_base),
+		.dst_id = xfer->dst_id,
+	};
+
+	return send_psi(xfer->sk, &pi);
+}
+
+static void close_server_xfer(struct page_xfer *xfer, u8 comp)
+{
+  if (comp) {
+    struct page_server_iov pi_end_comp = {
+      .cmd = PS_END_COMP,
+      .dst_id = xfer->dst_id,
+    };
+
+    if (send_psi(xfer->sk, &pi_end_comp)) {
+      pr_info("error: Could not send PS_END_COMP\n");
+    }
+    else {
+      pr_info("sent packet marking end of compression\n");
+    }
+  }
+
 	xfer->sk = -1;
 }
 
-static int open_page_server_xfer(struct page_xfer *xfer, int fd_type, unsigned long img_id)
+static int open_page_server_xfer(struct page_xfer *xfer, int fd_type, unsigned long img_id, u8 comp)
 {
 	char has_parent;
 	struct page_server_iov pi = {
 		.cmd = PS_IOV_OPEN2,
 	};
+
+	if (comp == 1) {
+	  pi.comp = 1;
+	  pr_info("Set pi.comp == 1, img_id = %lu\n", img_id);
+
+	  xfer->write_pagemap_comp = write_pagemap_to_server_comp;
+
+	}
+	else {
+	  pi.comp = 0;
+	}
 
 	xfer->sk = page_server_sk;
 	xfer->write_pagemap = write_pagemap_to_server;
@@ -344,7 +388,7 @@ static int write_pagemap_loc(struct page_xfer *xfer, struct iovec *iov, u32 flag
 	return 0;
 }
 
-static void close_page_xfer(struct page_xfer *xfer)
+static void close_page_xfer(struct page_xfer *xfer, u8 comp)
 {
 	if (xfer->parent != NULL) {
 		xfer->parent->close(xfer->parent);
@@ -414,13 +458,13 @@ out:
 	return 0;
 }
 
-int open_page_xfer(struct page_xfer *xfer, int fd_type, unsigned long img_id)
+int open_page_xfer(struct page_xfer *xfer, int fd_type, unsigned long img_id, u8 comp)
 {
 	xfer->offset = 0;
 	xfer->transfer_lazy = true;
 
 	if (opts.use_page_server)
-		return open_page_server_xfer(xfer, fd_type, img_id);
+	  return open_page_server_xfer(xfer, fd_type, img_id, comp);
 	else
 		return open_page_local_xfer(xfer, fd_type, img_id);
 }
@@ -434,6 +478,20 @@ static int page_xfer_dump_hole(struct page_xfer *xfer,
 			(unsigned int)(hole->iov_len / PAGE_SIZE));
 
 	if (xfer->write_pagemap(xfer, hole, flags))
+		return -1;
+
+	return 0;
+}
+
+static int page_xfer_dump_hole_comp(struct page_xfer *xfer,
+			       struct iovec *hole, u32 flags)
+{
+	BUG_ON(hole->iov_base < (void *)xfer->offset);
+	hole->iov_base -= xfer->offset;
+	pr_debug("\th %p [%u]\n", hole->iov_base,
+			(unsigned int)(hole->iov_len / PAGE_SIZE));
+
+	if (xfer->write_pagemap_comp(xfer, hole, flags))
 		return -1;
 
 	return 0;
@@ -465,6 +523,27 @@ static int dump_holes(struct page_xfer *xfer, struct page_pipe *pp,
 
 		hole_flags = get_hole_flags(pp, *cur_hole);
 		ret = page_xfer_dump_hole(xfer, &hole, hole_flags);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+static int dump_holes_comp(struct page_xfer *xfer, struct page_pipe *pp,
+		      unsigned int *cur_hole, void *limit)
+{
+	int ret;
+
+	for (; *cur_hole < pp->free_hole ; (*cur_hole)++) {
+		struct iovec hole = pp->holes[*cur_hole];
+		u32 hole_flags;
+
+		if (limit && hole.iov_base >= limit)
+			break;
+
+		hole_flags = get_hole_flags(pp, *cur_hole);
+		ret = page_xfer_dump_hole_comp(xfer, &hole, hole_flags);
 		if (ret)
 			return ret;
 	}
@@ -887,6 +966,7 @@ int page_xfer_dump_pages(struct page_xfer *xfer, struct page_pipe *pp)
 	unsigned int cur_hole = 0;
 	int ret;
 
+
 	pr_debug("Transferring pages:\n");
 
 	list_for_each_entry(ppb, &pp->bufs, l) {
@@ -918,6 +998,94 @@ int page_xfer_dump_pages(struct page_xfer *xfer, struct page_pipe *pp)
 	}
 
 	return dump_holes(xfer, pp, &cur_hole, NULL);
+}
+
+int page_xfer_dump_pages_comp(struct page_xfer *xfer, void *buf, unsigned have)
+{
+  int ret;
+  struct page_server_iov pi = {};
+  int val;
+
+  if (!have) {
+    pr_info("have == 0, returning without sending anything\n");
+    return 0;
+  }
+
+  pi.cmd = PS_PIPE_SZ;
+  pi.nr_pages = have;
+  pi.comp = 1;
+  pi.dst_id = xfer->dst_id; 
+
+  if (send_psi(xfer->sk, &pi)) {
+    pr_info("error: Could not send page dump psi\n");  
+  }
+  else {
+    pr_info("Sent special packet with size expectation %u\n", pi.nr_pages);
+  }
+
+
+  val = fcntl(xfer->sk, F_GETFL, 0);
+  //val = (val & O_NONBLOCK);
+
+  pr_info("Alak fcntl F_GETFL = %d\n", val);
+
+  ret = send(xfer->sk, buf, have, 0);
+  if (ret == -1) {
+    pr_info("error: Sending compressed data chunk failed, returned -1\n");
+    return ret;
+  }
+
+  pr_info("before ret!= have, errno = %s\n", strerror(errno));
+
+  if (ret != have) {
+    pr_info("error: Sent %d bytes, wanted to send %u: %s\n", ret, have, strerror(errno));
+    return -1;
+  }
+
+  pr_info("Successfully sent %d bytes of compressed data\n", ret);
+
+  return 0;
+}
+
+int page_xfer_dump_pagemap_comp(struct page_xfer *xfer, struct page_pipe *pp)
+{
+  struct page_pipe_buf *ppb;
+  unsigned int cur_hole = 0;
+  int ret;
+
+  pr_info("Transferring all pagemap iovecs at once:\n");
+
+  list_for_each_entry(ppb, &pp->bufs, l) {
+		unsigned int i;
+
+		pr_debug("\tbuf %d/%d\n", ppb->pages_in, ppb->nr_segs);
+
+		for (i = 0; i < ppb->nr_segs; i++) {
+			struct iovec iov = ppb->iov[i];
+			u32 flags;
+
+			ret = dump_holes_comp(xfer, pp, &cur_hole, iov.iov_base);
+			if (ret)
+				return ret;
+
+			xfer->offset = 0;
+			pr_info("dump_holes_comp returned %d\n", ret);
+			pr_info("iov.iov_base = %p, xfer->offset = %p\n", iov.iov_base, (void *)xfer->offset);
+
+			BUG_ON(iov.iov_base < (void *)xfer->offset);
+			iov.iov_base -= xfer->offset;
+			pr_debug("\tp %p [%u]\n", iov.iov_base,
+					(unsigned int)(iov.iov_len / PAGE_SIZE));
+
+			flags = ppb_xfer_flags(xfer, ppb);
+
+			if (xfer->write_pagemap_comp(xfer, &iov, flags))
+				return -1;
+		}
+	}
+
+	return dump_holes_comp(xfer, pp, &cur_hole, NULL);
+
 }
 
 /*
@@ -1023,7 +1191,7 @@ static struct pipe_read_dest pipe_read_dest = {
 static void page_server_close(void)
 {
 	if (cxfer.dst_id != ~0)
-		cxfer.loc_xfer.close(&cxfer.loc_xfer);
+	  cxfer.loc_xfer.close(&cxfer.loc_xfer, 0);
 	if (pipe_read_dest.sink_fd != -1) {
 		close(pipe_read_dest.sink_fd);
 		close(pipe_read_dest.p[0]);
@@ -1031,10 +1199,21 @@ static void page_server_close(void)
 	}
 }
 
-static int page_server_open(int sk, struct page_server_iov *pi)
+static int page_server_open(int sk, struct page_server_iov *pi, u8 comp, LZ4F_dctx **dctx)
 {
 	int type;
 	unsigned long id;
+	size_t ret;
+
+	if (comp) {
+	  ret = LZ4F_createDecompressionContext(dctx, LZ4F_VERSION);
+
+	  if (LZ4F_isError(ret)) {
+	    pr_info("error: failed on create decompression context\n");
+	    return ret;
+	  }
+
+	}
 
 	type = decode_pm(pi->dst_id, &id);
 	if (type == -1) {
@@ -1055,7 +1234,7 @@ static int page_server_open(int sk, struct page_server_iov *pi)
 		char has_parent = !!cxfer.loc_xfer.parent;
 		if (__send(sk, &has_parent, 1, 0) != 1) {
 			pr_perror("Unable to send response");
-			close_page_xfer(&cxfer.loc_xfer);
+			close_page_xfer(&cxfer.loc_xfer, 0);
 			return -1;
 		}
 	}
@@ -1067,7 +1246,7 @@ static int prep_loc_xfer(struct page_server_iov *pi)
 {
 	if (cxfer.dst_id != pi->dst_id) {
 		pr_warn("Deprecated IO w/o open\n");
-		return page_server_open(-1, pi);
+		return page_server_open(-1, pi, 0, NULL);
 	} else
 		return 0;
 }
@@ -1140,6 +1319,181 @@ static int page_server_add(int sk, struct page_server_iov *pi, u32 flags)
 	return 0;
 }
 
+
+static int page_server_add_comp(int sk, struct page_server_iov *pi, LZ4F_dctx* dctx)
+{
+	size_t len;
+	struct page_xfer *lxfer = &cxfer.loc_xfer;
+	struct iovec iov;
+	void *buf, *decomp_buf;
+	int ret;
+	unsigned have;
+
+	if (prep_loc_xfer(pi))
+		return -1;
+
+
+	len = pi->nr_pages;
+
+	pr_info("Received special packet, will be expecting %ld bytes next\n", len);
+
+	buf = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+
+	if (buf == MAP_FAILED) {
+	  pr_info("error: mmap failed\n");
+	  return -1;
+	}
+
+
+	ssize_t chunk;
+
+
+	/*
+	chunk = len;
+	if (chunk > cxfer.pipe_size)
+	*/
+	chunk = cxfer.pipe_size;
+
+		/*
+		 * Splicing into a pipe may end up blocking if pipe is "full",
+		 * and we need the SPLICE_F_NONBLOCK flag here. At the same time
+		 * splicing from UNIX socket with this flag aborts splice with
+		 * the EAGAIN if there's no data in it (TCP looks at the socket
+		 * O_NONBLOCK flag _only_ and waits for data), so before doing
+		 * the non-blocking splice we need to explicitly wait.
+		 */
+
+	if (sk_wait_data(sk) < 0) {
+	  pr_perror("Can't poll socket");
+	  return -1;
+	}
+
+
+		//chunk = splice(sk, NULL, cxfer.p[1], NULL, chunk,
+		//	       SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+
+
+	pr_info("recv_begin\n");
+	ret = recv(sk, buf, len, MSG_WAITALL);
+	pr_info("recv_end\n");
+
+	if (ret < 0) {
+	  pr_perror("error: Can't read from socket\n");
+	  return -1;
+	}
+
+	if (ret == 0) {
+	  pr_err("error: A socket was closed unexpectedly\n");
+	  return -1;
+	}
+
+	if (ret != len) {
+	  pr_info("error: Expected %ld bytes, got %d\n", len, ret);
+	  return -1;
+	}
+
+
+	decomp_buf = mmap(NULL, chunk, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+	if (buf == MAP_FAILED) {
+          pr_info("error: mmap failed\n");
+          return -1;
+        }
+
+
+	size_t total_consumed = 0;
+
+	size_t status = 0;
+	size_t input_len;
+
+	for(;;) {
+	  size_t dst_cap = chunk;
+
+	  input_len = len - total_consumed;
+
+
+	  if (!input_len) {
+
+	    break;
+	  }
+
+	  pr_info("decompress_begin\n");
+	  status = LZ4F_decompress(dctx, decomp_buf, &dst_cap, buf + total_consumed, &input_len, /* LZ4F_decompressOptions_t */ NULL);
+	  pr_info("decompress_end\n");
+
+	  if (LZ4F_isError(status)) {
+	    pr_info("error: in LZ4F_decompress,errcode = %d, %s\n", status, LZ4F_getErrorName(status));
+	    return -1;
+	  }
+
+
+	  if (dst_cap) {
+	    pr_info("write_tmpfs_begin\n");
+	    ret = write(cxfer.p[1], decomp_buf, dst_cap);
+
+	    if (ret == -1) {
+	      pr_info("error: Could not write to cxfer pipe\n");
+	      return -1;
+	    }
+
+	    if (ret != dst_cap) {
+	      pr_info("error: Wanted to write %u pages to cxfer, wrote %d\n", dst_cap, ret);
+	      return -1;
+	    }
+	    if (lxfer->write_pages(lxfer, cxfer.p[0], dst_cap)) {
+	      pr_info("error: lxfer->write_pages returned non-zero\n");
+	      return -1;
+	    }
+	    pr_info("write_tmpfs_end\n");
+	  }
+
+
+	  total_consumed += input_len;
+	}
+
+	if (!status) {
+
+	  LZ4F_errorCode_t code = LZ4F_freeDecompressionContext(dctx);
+
+	  if (code == 0) {
+	    pr_info("successfully finished decompression\n");
+	  }
+	  else {
+	    pr_info("error: freeDecompressionContext returned error\n");
+	  }
+	}
+
+	if (munmap(buf, len)) {
+	  pr_info("error: munmap failed\n");
+	}
+
+	if (munmap(decomp_buf, chunk)) {
+	  pr_info("error: munmap failed\n");
+	}
+
+
+	return 0;
+}
+
+static int page_server_iov_add_comp(int sk, struct page_server_iov *pi, u32 flags)
+{
+	size_t len;
+	struct page_xfer *lxfer = &cxfer.loc_xfer;
+	struct iovec iov;
+
+	pr_info("page_server_iov_add_comp Adding %"PRIx64"/%u\n", pi->vaddr, pi->nr_pages);
+
+	if (prep_loc_xfer(pi))
+		return -1;
+
+	psi2iovec(pi, &iov);
+	if (lxfer->write_pagemap(lxfer, &iov, flags))
+		return -1;
+
+	pr_info("done\n");
+
+	return 0;
+}
+
 static int page_server_get_pages(int sk, struct page_server_iov *pi)
 {
 	struct pstree_item *item;
@@ -1192,6 +1546,9 @@ static int page_server_serve(int sk)
 	bool flushed = false;
 	bool receiving_pages = !opts.lazy_pages;
 
+
+	LZ4F_dctx* dctx;
+
 	if (receiving_pages) {
 		/*
 		 * This socket only accepts data except one thing -- it
@@ -1216,10 +1573,15 @@ static int page_server_serve(int sk)
 	while (1) {
 		struct page_server_iov pi;
 		u32 cmd;
+		u8 comp;
 
+		pr_info("packet_begin\n");
 		ret = __recv(sk, &pi, sizeof(pi), MSG_WAITALL);
-		if (!ret)
-			break;
+		pr_info("packet_end\n");
+		if (!ret) {
+		  pr_info("__recv returned %d, breaking\n", ret);
+		  break;
+		}
 
 		if (ret != sizeof(pi)) {
 			pr_perror("Can't read pagemap from socket");
@@ -1229,13 +1591,17 @@ static int page_server_serve(int sk)
 
 		flushed = false;
 		cmd = decode_ps_cmd(pi.cmd);
+		comp = pi.comp;
+
+
+		pr_info("cmd = %d\n", cmd);
 
 		switch (cmd) {
 		case PS_IOV_OPEN:
-			ret = page_server_open(-1, &pi);
+		  ret = page_server_open(-1, &pi, 0, NULL);
 			break;
 		case PS_IOV_OPEN2:
-			ret = page_server_open(sk, &pi);
+		  ret = page_server_open(sk, &pi, comp, &dctx);
 			break;
 		case PS_IOV_PARENT:
 			ret = page_server_check_parent(sk, &pi);
@@ -1256,6 +1622,16 @@ static int page_server_serve(int sk)
 			ret = page_server_add(sk, &pi, flags);
 			break;
 		}
+		case PS_IOV_COMP:
+		  {
+		    u32 flags;
+
+		    flags = decode_ps_flags(pi.cmd);
+		    pr_info("pagemap_write_begin\n");
+		    ret = page_server_iov_add_comp(sk, &pi, flags);
+		    pr_info("pagemap_write_end\n");
+		    break;
+		  }
 		case PS_IOV_FLUSH:
 		case PS_IOV_FLUSH_N_CLOSE:
 		{
@@ -1278,6 +1654,26 @@ static int page_server_serve(int sk)
 		case PS_IOV_GET:
 			ret = page_server_get_pages(sk, &pi);
 			break;
+
+		case PS_END_COMP:
+		  {
+		    ret = 0;
+		    pr_info("In case PS_END_COMP\n");
+
+		    break;
+		  }
+		case PS_PIPE_SZ:
+		  {
+		    ret = page_server_add_comp(sk, &pi, dctx);
+
+		    if (!ret)
+		      pr_info("page_server_add_comp returned %d\n", ret);
+		    else
+		      pr_info("error: page_server_add_comp returned %d\n", ret);
+
+
+		    break;
+		  }
 		default:
 			pr_err("Unknown command %u\n", pi.cmd);
 			ret = -1;
@@ -1285,7 +1681,10 @@ static int page_server_serve(int sk)
 		}
 
 		if (ret || (pi.cmd == PS_IOV_FLUSH_N_CLOSE))
-			break;
+		  {
+		    pr_info("breaking out of loop, ret == %d, pi.cmd == FLUSH_N_CLOSE? %d\n", pi.cmd == PS_IOV_FLUSH_N_CLOSE);
+		    break;
+		  }
 	}
 
 	if (receiving_pages && !ret && !flushed) {
@@ -1311,7 +1710,11 @@ static int page_server_serve(int sk)
 
 	pr_info("Session over\n");
 
-	close(sk);
+	if(close(sk)) {
+	  pr_info("error: close(sk) returned non zero\n");
+	}
+
+	pr_info("page_server_serve() returning %d\n", ret);
 	return ret;
 }
 
