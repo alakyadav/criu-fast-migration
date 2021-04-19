@@ -50,4 +50,27 @@ int prepare_vmas(struct pstree_item *t, struct task_restore_args *ta);
 int unmap_guard_pages(struct pstree_item *t);
 int prepare_mappings(struct pstree_item *t);
 bool should_dump_page(VmaEntry *vmae, u64 pme);
+
+extern unsigned long long uncomp_bytes;
+extern unsigned long long comp_bytes;
+
+extern u32 idx_len;
+extern u32 as;
+extern int32_t bound;
+extern u32 page_len;
+extern u32 comp_len;
+
+extern void *dedup_cache;
+extern void *dedup_buf;
+extern u64 num_sets;
+extern u64 num_lines;
+extern u64 line_len;
+
+extern u64 op_count;
+
+extern u64 hits;
+extern u64 replace;
+extern u64 no_replace;
+extern u64 false_pos;
+
 #endif /* __CR_MEM_H__ */
