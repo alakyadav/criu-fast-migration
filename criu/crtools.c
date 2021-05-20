@@ -20,6 +20,8 @@
 
 #include <sys/utsname.h>
 
+#include <pthread.h>
+
 #include "int.h"
 #include "page.h"
 #include "common/compiler.h"
@@ -46,6 +48,43 @@
 
 #include "setproctitle.h"
 #include "sysctl.h"
+
+#include "mem.h"
+
+unsigned long long uncomp_bytes = 0;
+unsigned long long comp_bytes = 0;
+
+u32 idx_len = 1;
+u32 as = 2;
+int32_t bound = 5;
+u32 page_len = 100;
+u32 comp_len = 2;
+
+void *dedup_cache = NULL;
+void *dedup_buf_begin = NULL;
+void *dedup_buf_end = NULL;
+u64 final_count = 0;
+
+u64 num_sets = 0;
+u64 num_lines = 0;
+u64 line_len = 0;
+
+u64 op_count = 0;
+
+u64 hits = 0;
+u64 replace = 0;
+u64 no_replace = 0;
+u64 false_pos = 0;
+
+if (pthread_mutex_init(&head_lock, NULL)) {
+  pr_info("error: could not initialize head lock\n");
+  exit(1);
+}
+
+if (pthread_mutex_init(&tail_lock, NULL)) {
+  pr_info("error: could not initialize tail lock\n");
+  exit(1);
+}
 
 void flush_early_log_to_stderr(void) __attribute__((destructor));
 
@@ -75,6 +114,7 @@ int main(int argc, char *argv[], char *envp[])
 	bool has_exec_cmd = false;
 	bool has_sub_command;
 	int state = PARSING_GLOBAL_CONF;
+
 
 	BUILD_BUG_ON(CTL_32 != SYSCTL_TYPE__CTL_32);
 	BUILD_BUG_ON(__CTL_STR != SYSCTL_TYPE__CTL_STR);
