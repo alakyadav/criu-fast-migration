@@ -8,6 +8,9 @@
 #include "proc_parse.h"
 #include "inventory.pb-c.h"
 
+#include <pthread.h>
+#include <semaphore.h>
+
 struct parasite_ctl;
 struct vm_area_list;
 struct page_pipe;
@@ -20,6 +23,7 @@ struct mem_dump_ctl {
 	struct proc_pid_stat	*stat;
 	InventoryEntry		*parent_ie;
 };
+
 
 extern bool vma_has_guard_gap_hidden(struct vma_area *vma);
 extern bool page_is_zero(u64 pme);
@@ -50,4 +54,53 @@ int prepare_vmas(struct pstree_item *t, struct task_restore_args *ta);
 int unmap_guard_pages(struct pstree_item *t);
 int prepare_mappings(struct pstree_item *t);
 bool should_dump_page(VmaEntry *vmae, u64 pme);
+
+extern unsigned long long uncomp_bytes;
+extern unsigned long long comp_bytes;
+
+extern u32 idx_len;
+extern int64_t bound;
+extern u32 page_len;
+
+extern u8 n_threads;
+extern char **del_caches;
+extern char *input_bufs;
+extern u32 cons_count;
+extern u32 prod_count;
+extern u64 num_lines;
+extern u64 line_len;
+extern int *threads_sockets;
+
+extern pthread_mutex_t lock_ready, lock_done;
+extern sem_t s_prod, s_cons;
+extern int head_ready, head_done;
+extern int *stack_ready, *stack_done;
+
+int *ask_data;
+
+extern u32 min_seq;
+extern u32 max_seq;
+
+extern int min_idx;
+extern int max_idx;
+
+extern int n_oblocks;
+
+extern char *output_bufs;
+extern int comp_end;
+extern int del_flags;
+
+int is_full(int ready);
+int is_empty(int ready);
+int insert(int x, int ready);
+int pop(int ready);
+void *delta_thread(void *id);
+
+char *get_line(u64 n, int tid);
+int64_t *get_count(char *line);
+u64 get_key_buf(char *buf);
+
+void clear_cache_count(char **dedup_cache);
+void clear_cache_dirty(char *input_bufs);
+
 #endif /* __CR_MEM_H__ */

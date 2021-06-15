@@ -12,9 +12,13 @@
 .git-ignore
 *.patch
 *.pyc
+*#
 cscope*
 tags
 TAGS
+GRTAGS
+GTAGS
+GPATH
 Makefile.local
 compel/compel
 compel/compel-host-bin

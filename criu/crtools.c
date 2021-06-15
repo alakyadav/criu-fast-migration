@@ -20,6 +20,8 @@
 
 #include <sys/utsname.h>
 
+#include <pthread.h>
+
 #include "int.h"
 #include "page.h"
 #include "common/compiler.h"
@@ -46,6 +48,49 @@
 
 #include "setproctitle.h"
 #include "sysctl.h"
+
+#include "mem.h"
+#include <semaphore.h>
+#include <lz4frame.h>
+
+unsigned long long uncomp_bytes = 0;
+unsigned long long comp_bytes = 0;
+
+u32 idx_len = 1;
+int64_t bound = 15;
+u32 page_len = 4096 * 1024L;
+
+u8 n_threads = 4;
+char **del_caches;
+char *input_bufs;
+
+int *stack_ready;
+int *stack_done;
+int *threads_sockets;
+
+u32 cons_count;
+u32 prod_count;
+
+u64 num_lines = 0;
+u64 line_len = 0;
+
+int head_ready, head_done;
+
+pthread_mutex_t lock_ready, lock_done;
+sem_t s_prod, s_cons;
+
+int *ask_data;
+
+char *output_bufs;
+
+u32 min_seq;
+u32 max_seq;
+
+int min_idx;
+int max_idx;
+
+int n_oblocks = 1000;
+int comp_end = 0;
 
 void flush_early_log_to_stderr(void) __attribute__((destructor));
 
@@ -75,6 +120,7 @@ int main(int argc, char *argv[], char *envp[])
 	bool has_exec_cmd = false;
 	bool has_sub_command;
 	int state = PARSING_GLOBAL_CONF;
+
 
 	BUILD_BUG_ON(CTL_32 != SYSCTL_TYPE__CTL_32);
 	BUILD_BUG_ON(__CTL_STR != SYSCTL_TYPE__CTL_STR);

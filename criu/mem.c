@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <sys/syscall.h>
 #include <sys/prctl.h>
+#include <math.h>
 
 #include "types.h"
 #include "cr_options.h"
@@ -33,6 +34,48 @@
 
 #include "protobuf.h"
 #include "images/pagemap.pb-c.h"
+
+#include <string.h>
+#include <pthread.h>
+#include <semaphore.h>
+#include <time.h>
+#include <errno.h>
+#include <lz4frame.h>
+
+
+int exists_in(int *seen_fds, int fd) {
+  for (int i = 0; i < NR_PIPES_PER_CHUNK; i++) {
+    if (seen_fds[i] == fd)
+      return 1;
+  }
+  return 0; 
+}
+
+int add_to(int *seen_fds, int fd) {
+  for (int i = 0; i < NR_PIPES_PER_CHUNK; i++) {
+    if (seen_fds[i] == -1) {
+      seen_fds[i] = fd;
+      return 0;
+    } 
+  }
+  return -1;
+}
+
+void init_pipe_fdlist(int *seen_fds) {
+  for (int i = 0; i < NR_PIPES_PER_CHUNK; i++) {
+    seen_fds[i] = -1;
+  }
+}
+
+int count_filled_entries(int *seen_fds) {
+  int count = 0;
+  for (int i = 0; i < NR_PIPES_PER_CHUNK; i++) {
+    if (seen_fds[i] != -1) {
+      count++;
+    }
+  }
+  return count;
+}
 
 static int task_reset_dirty_track(int pid)
 {
@@ -307,6 +350,37 @@ static int xfer_pages(struct page_pipe *pp, struct page_xfer *xfer)
 	return ret;
 }
 
+int xfer_pages_comp(struct page_xfer *xfer, void *dedup_buf, unsigned have)
+{
+	int ret;
+
+	/*
+	 * Step 3 -- write pages into image (or delay writing for
+	 *           pre-dump action (see pre_dump_one_task)
+	 */
+	timing_start(TIME_MEMWRITE);
+	ret = page_xfer_dump_pages_comp(xfer, dedup_buf, have);
+	timing_stop(TIME_MEMWRITE);
+
+	return ret;
+}
+
+int xfer_pagemap_comp(struct page_pipe *pp, struct page_xfer *xfer)
+{
+	int ret;
+
+	/*
+	 * Step 3 -- write pages into image (or delay writing for
+	 *           pre-dump action (see pre_dump_one_task)
+	 */
+	//timing_start(TIME_MEMWRITE);
+	ret = page_xfer_dump_pagemap_comp(xfer, pp);
+	//timing_stop(TIME_MEMWRITE);
+
+
+	return ret;
+}
+
 static int detect_pid_reuse(struct pstree_item *item,
 			    struct proc_pid_stat* pps,
 			    InventoryEntry *parent_ie)
@@ -347,16 +421,37 @@ static int detect_pid_reuse(struct pstree_item *item,
 	return 0;
 }
 
+
 static int generate_vma_iovs(struct pstree_item *item, struct vma_area *vma,
 			     struct page_pipe *pp, struct page_xfer *xfer,
 			     struct parasite_dump_pages_args *args,
 			     struct parasite_ctl *ctl, pmc_t *pmc,
 			     bool has_parent, bool pre_dump,
-			     int parent_predump_mode)
+			     int parent_predump_mode,
+			     u32 *prod_count_tmp
+			     )
 {
 	u64 off = 0;
 	u64 *map;
 	int ret;
+
+	FILE *buf_fd;
+	//void *temp_buf, *temp_buf_comp, *temp_buf_comp2;
+	//int second_pipe[2];
+	//int seen_fds[NR_PIPES_PER_CHUNK];
+	struct page_pipe_buf *curr_ppb;
+
+	int32_t status;
+	int my_pid;
+	char file_name[200];
+
+	unsigned have;
+	int comp_ret;
+	int block_id;
+
+	my_pid = item->pid->ns->virt;
+
+	//buf_fd = fopen(file_name, "a");
 
 	if (!vma_area_is_private(vma, kdat.task_size) &&
 				!vma_area_is(vma, VMA_ANON_SHARED))
@@ -421,21 +516,332 @@ static int generate_vma_iovs(struct pstree_item *item, struct vma_area *vma,
 	if (vma_area_is(vma, VMA_ANON_SHARED))
 		return add_shmem_area(item->pid->real, vma->e, map);
 
+
+	my_pid = item->pid->ns->virt;
+
+
 again:
+
 	ret = generate_iovs(item,vma, pp, map, &off, has_parent);
+
+
 	if (ret == -EAGAIN) {
 		BUG_ON(!(pp->flags & PP_CHUNK_MODE));
 
+
 		ret = drain_pages(pp, ctl, args);
-		if (!ret)
-			ret = xfer_pages(pp, xfer);
+
+
 		if (!ret) {
-			page_pipe_reinit(pp);
-			goto again;
+
+
+		  ret = xfer_pagemap_comp(pp, xfer);
+
+
+		  if (ret) {
+		    pr_info("error:  xfer_pagemap_comp returned %d\n", ret);
+		  }
 		}
+
+
+		list_for_each_entry(curr_ppb, &pp->bufs, l) {
+
+		  if (!ret) {
+
+		    u64 left = (u64)curr_ppb->pages_in * PAGE_SIZE;
+
+		    while (left) {
+
+		      if (sem_wait(&s_prod)) {
+			pr_info("Error waiting prod\n");
+			return -1;
+		      }
+
+		      /* Fetch from done queue */
+		      if (pthread_mutex_lock(&lock_done)) {
+			pr_info("prod: Error while locking done\n");
+			return -1;
+		      }
+
+		      /* Get block id */
+		      block_id = pop(0);
+
+		      if (pthread_mutex_unlock(&lock_done)) {
+			pr_info("Error while unlocking done\n");
+			return -1;
+		      }
+
+		      if (block_id == -1) {
+			pr_info("Error: can't pop, done is empty\n");
+			return -1;
+		      }
+
+		      /* Write to block */
+		      char *t_buf = input_bufs + (block_id * (8 + page_len));
+		      /* Read in data */
+		      status = read(curr_ppb->p[0], t_buf + 8, page_len);
+		      if (status <= 0) {
+			pr_info("Error while reading in to userspace\n");
+			return -1;
+		      }
+
+		      uncomp_bytes += status;
+
+
+		      memcpy(t_buf, prod_count_tmp, 4);
+		      memcpy(t_buf + 4, &status, 4);
+
+		      left -= status;
+		      *prod_count_tmp += 1;
+
+
+		      /* Release into the ready queue */
+		      if (pthread_mutex_lock(&lock_ready)) {
+			pr_info("prod: Error while locking ready\n");
+			return -1;
+		      }
+
+		      if (insert(block_id, 1)) {
+			pr_info("prod: error while inserting to ready: full\n");
+			return -1;
+		      }
+
+		      if (pthread_mutex_unlock(&lock_ready)) {
+			pr_info("Error while unlocking ready\n");
+			return -1;
+		      }
+
+
+		      sem_post(&s_cons);
+		    }
+		  }  
+		}
+
+
+		if (!ret) {
+		  page_pipe_reinit(pp);
+		  goto again;
+		}
+
 	}
 
+
 	return ret;
+}
+
+int is_full(int ready) {
+  return ready ? (head_ready == n_threads - 1) : (head_done == n_threads - 1);
+}
+
+int is_empty(int ready) {
+  return ready ? (head_ready == -1) : (head_done == -1);
+}
+
+int insert(int x, int ready) {
+  if (is_full(ready)) {
+    return -1;
+  }
+
+  if (ready) {
+    head_ready += 1;
+    stack_ready[head_ready] = x;
+  }
+  else {
+    head_done += 1;
+    stack_done[head_done] = x;
+  }
+
+  return 0;
+}
+
+int pop(int ready) {
+  if (is_empty(ready)) {
+    return -1;
+  }
+
+  int temp = ready ? stack_ready[head_ready] : stack_done[head_done];
+
+  if (ready) {
+    head_ready -= 1;
+  }
+  else {
+    head_done -= 1;
+  }
+
+  return temp;
+}
+
+void *delta_thread(void *id) {
+  int tid = (int)id;
+  const struct timespec timeout = {
+    .tv_sec = 0,
+    .tv_nsec = 100000000L
+  };
+  u32 size;
+  int ret;
+  char *line;
+  int64_t *curr_count;
+
+  LZ4F_compressionContext_t lz4ctx;
+  const LZ4F_preferences_t kPrefs = {
+    { LZ4F_max256KB, LZ4F_blockLinked, LZ4F_noContentChecksum, LZ4F_frame,
+      0 /* unknown content size */,
+      0 /* no dictID */,
+      LZ4F_noBlockChecksum
+    },
+    1,   /* compression level; 0 == default */
+    1,   /* autoflush */
+    0,   /* favor decompression speed */
+    { 0, 0, 0 },  /* reserved, must be set to 0 */
+  };
+
+  pr_info("LZ4F_VERSION: %d: tid %d\n", LZ4F_VERSION, tid);
+  size_t const ctxCreation = LZ4F_createCompressionContext(&lz4ctx, LZ4F_VERSION);
+  if (LZ4F_isError(ctxCreation)) {
+    pr_info("error: LZ4 initialization failed\n");
+    exit(1);
+  }
+
+  /* | Seq no (4) | Len (4) | Data | */
+  char *newbuf =  mmap(NULL, 8 + (2 * page_len),  PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, 
+		       -1, 0);
+  if (newbuf == MAP_FAILED) {
+    pr_info("error: newbuf mmap failed\n");
+    exit(1);
+  }
+
+  size_t headerSize = LZ4F_compressBegin(lz4ctx, newbuf + 8, LZ4F_HEADER_SIZE_MAX, &kPrefs);
+  if (LZ4F_isError(headerSize)) {
+    pr_info("error: header writing failed\n");
+    exit(1);
+  }
+  else {
+    pr_info("sending header of size %llu: tid %d\n", headerSize, tid);
+  }
+
+  u32 headerSize1 = headerSize;
+  memcpy(newbuf + 4, &headerSize1, 4);
+
+  //comp_bytes += headerSize + 8;
+
+  if (send(threads_sockets[tid], newbuf, 8 + headerSize, 0) != 8 + headerSize) {
+    pr_info("error: Could not send header: tid %d\n", tid);
+    exit(1);
+  }
+
+  if ((2 * (size_t)page_len) < LZ4F_compressBound(page_len, &kPrefs)) {
+    pr_info("error: 2 * page_len < compressBound: tid %d\n", tid);
+    exit(1);
+  }
+
+  char *t_buf;
+
+  while (1) {
+
+    /* Wait for a ready buffer */
+    while (sem_timedwait(&s_cons, &timeout)) {
+
+      if (errno == ETIMEDOUT) {
+	if (prod_count > 0 && cons_count == prod_count) {
+
+	  size_t compressedEndSize = LZ4F_compressEnd(lz4ctx, newbuf + 8, (2 * (size_t)page_len), NULL);
+	  if (LZ4F_isError(compressedEndSize)) {
+	    pr_info("error: could not write compress footer\n");
+	    exit(1);
+	  }
+
+	  u32 endseq = 0;
+	  u32 compressedEndSize1 = compressedEndSize;
+	  memcpy(newbuf, &endseq, 4);
+	  memcpy(newbuf + 4, &compressedEndSize1, 4);
+
+
+	  if (send(threads_sockets[tid], newbuf, 8 + compressedEndSize, 0) != 8 + compressedEndSize) {
+	    pr_info("error: Could not send header: tid %d\n", tid);
+	    exit(1);
+	  }
+
+
+	  pr_info("Seems to be over, exiting thread %d\n", tid);
+	  pthread_exit(NULL);
+	}
+	else {
+	  continue;
+	}
+      }
+      else {
+	pr_info("error while waiting\n");
+	exit(1);
+      }
+    }
+
+
+    /* Pop from ready stack */
+    if (pthread_mutex_lock(&lock_ready)) {
+      pr_info("error while locking ready\n");
+      exit(1);
+    }
+
+    int block_id = pop(1);
+    if (block_id == -1) {
+      pr_info("error: can't pop, ready is empty\n");
+      exit(1);
+    }
+
+    if (pthread_mutex_unlock(&lock_ready)) {
+      pr_info("error while unlocking ready\n");
+      exit(1);
+    }
+
+    t_buf = input_bufs + (block_id * (8 + page_len));
+    size_t len = *(u32 *)(t_buf + 4);
+    u32 local_seq = *(u32 *)(t_buf);
+
+
+    /* Compress and send */
+
+    size_t compressedSize = LZ4F_compressUpdate(lz4ctx, newbuf + 8, (2 * (size_t)page_len), t_buf + 8, len, NULL);
+    if (LZ4F_isError(compressedSize)) {
+      pr_info("outer: error in LZ4 compression, compressedsize = %llu: tid %d\n", compressedSize, tid);
+      exit(1);
+    }
+
+
+    comp_bytes += (compressedSize + 8);
+
+    u32 compressedSize1 = compressedSize;
+    /* Copying sequence number and size to new buffer to minimize number of send() calls */
+    memcpy(newbuf, t_buf, 4);
+    memcpy(newbuf + 4, &compressedSize1, 4);
+
+    if (send(threads_sockets[tid], newbuf, 8 + compressedSize, 0) != 8 + compressedSize) {
+      pr_info("error: Could not send full buf: %s tid %d\n", strerror(errno), tid);
+      exit(1);
+    }
+
+
+    /* Put buffer in done stack */
+    if (pthread_mutex_lock(&lock_done)) {
+      pr_info("error while locking done\n");
+      exit(1);
+    }
+
+    if (insert(block_id, 0)) {
+      pr_info("error while inserting to done: full\n");
+      exit(1);
+    }
+
+    cons_count += 1;
+
+    if (pthread_mutex_unlock(&lock_done)) {
+      pr_info("error while unlocking done\n");
+      exit(1);
+    }
+
+    sem_post(&s_prod);
+  }
+  munmap(newbuf, 8 + (2 * page_len));
+
 }
 
 static int __parasite_dump_pages_seized(struct pstree_item *item,
@@ -454,6 +860,40 @@ static int __parasite_dump_pages_seized(struct pstree_item *item,
 	int possible_pid_reuse = 0;
 	bool has_parent;
 	int parent_predump_mode = -1;
+
+	FILE *buf_fd;
+	struct page_pipe_buf *curr_ppb;
+
+	int32_t status;
+	int my_pid;
+	u32 prod_count_tmp = 0;
+	int thread_ret;
+	int block_id;
+	char file_name[200];
+	//int data_sk = -1;
+	//int thread_ret = -1;
+	pthread_t thread_ids[n_threads];
+	struct page_xfer xfer_data = { .parent = NULL };
+
+
+	my_pid = item->pid->ns->virt;
+
+
+	if (!input_bufs) {
+	  /* Allocate input buffers 
+	   * | Seq no (4) | Len (4) | Data |
+	   */
+	  input_bufs = mmap(NULL, n_threads * (8 + page_len),  PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+	  if (input_bufs == MAP_FAILED) {
+	    pr_info("error: input_bufs mmap failed\n");
+	    return -1;
+	  }
+
+	  stack_ready = mmap(NULL, sizeof(int) * n_threads,  PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	  stack_done = mmap(NULL, sizeof(int) * n_threads,  PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	}
+
 
 	pr_info("\n");
 	pr_info("Dumping pages (type: %d pid: %d)\n", CR_FD_PAGES, item->pid->real);
@@ -493,11 +933,59 @@ static int __parasite_dump_pages_seized(struct pstree_item *item,
 		 * right here. For pre-dumps the pp will be taken by the
 		 * caller and handled later.
 		 */
-		ret = open_page_xfer(&xfer, CR_FD_PAGEMAP, vpid(item));
+
+	        pr_info("0.11\n");
+		if (pthread_mutex_init(&lock_ready, NULL)) {
+		  pr_info("error: could not initialize lock_ready\n");
+		  return -1;
+		}
+
+		if (pthread_mutex_init(&lock_done, NULL)) {
+		  pr_info("error: could not initialize lock_done\n");
+		  return -1;
+		}
+
+		if (sem_init(&s_prod, 0, n_threads)) {
+		  pr_info("Error initializing semaphore s_prod\n");
+		  return -1;
+		}
+
+		if (sem_init(&s_cons, 0, 0)) {
+		  pr_info("Error initializing semaphore s_cons\n");
+		  return -1;
+		}
+
+		cons_count = 0;
+		prod_count = 0;
+
+		head_ready = -1;
+		head_done = -1;
+
+
+		for (int i = 0; i < n_threads; i++) {
+		  if (insert(i, 0)) {
+		    pr_info("Error inserting\n");
+		    return -1;
+		  }
+		}
+
+	        ret = open_page_xfer(&xfer, CR_FD_PAGEMAP, vpid(item), 1);
 		if (ret < 0)
 			goto out_pp;
 
 		xfer.transfer_lazy = !mdc->lazy;
+
+
+		//open_page_server_data(&xfer_data);
+		for (int i = 0; i < n_threads; i++) {
+		  thread_ret = pthread_create(thread_ids + i, NULL, delta_thread, (void *)(i));
+		  if (thread_ret) {
+		    pr_info("error: pthread_create() returned %d for delta_thread %d\n", thread_ret, i);
+		    return -1;
+		  }
+		}
+
+
 	} else {
 		ret = check_parent_page_xfer(CR_FD_PAGEMAP, vpid(item));
 		if (ret < 0)
@@ -515,39 +1003,168 @@ static int __parasite_dump_pages_seized(struct pstree_item *item,
 	}
 
 
-	/*
-	 * Step 1 -- generate the pagemap
-	 */
-	args->off = 0;
-	has_parent = !!xfer.parent && !possible_pid_reuse;
-	if(mdc->parent_ie)
-		parent_predump_mode = mdc->parent_ie->pre_dump_mode;
+	if (!mdc->pre_dump) {
 
-	list_for_each_entry(vma_area, &vma_area_list->h, list) {
-		ret = generate_vma_iovs(item, vma_area, pp, &xfer, args, ctl,
-					&pmc, has_parent, mdc->pre_dump,
-					parent_predump_mode);
-		if (ret < 0)
-			goto out_xfer;
+
+	  /*
+	   * Step 1 -- generate the pagemap
+	   */
+	  args->off = 0;
+	  has_parent = !!xfer.parent && !possible_pid_reuse;
+	  if(mdc->parent_ie)
+	    parent_predump_mode = mdc->parent_ie->pre_dump_mode;
+
+	  list_for_each_entry(vma_area, &vma_area_list->h, list) {
+	    ret = generate_vma_iovs(item, vma_area, pp, &xfer, args, ctl,
+				    &pmc, has_parent, mdc->pre_dump,
+				    parent_predump_mode,
+				    &prod_count_tmp);
+	    if (ret < 0)
+	      goto out_xfer;
+	  }
+
+
+	  if (mdc->lazy)
+	    memcpy(pargs_iovs(args), pp->iovs,
+		   sizeof(struct iovec) * pp->nr_iovs);
+
+	  /*
+	   * Faking drain_pages for pre-dump here. Actual drain_pages for pre-dump
+	   * will happen after task unfreezing in cr_pre_dump_finish(). This is
+	   * actual optimization which reduces time for which process was frozen
+	   * during pre-dump.
+	   */
+	  if (mdc->pre_dump && opts.pre_dump_mode == PRE_DUMP_READ)
+	    ret = 0;
+	  else {
+
+	    ret = drain_pages(pp, ctl, args);
+
+	  }
+
+	  if (!ret && !mdc->pre_dump) {
+
+
+	    ret = xfer_pagemap_comp(pp, &xfer);
+
+
+	    if (ret) {
+	      pr_info("error: outer: xfer_pagemap_comp returned %d\n", ret);
+	    }
+
+
+	    //buf_fd = fopen(file_name, "a");
+
+	    list_for_each_entry(curr_ppb, &pp->bufs, l) {
+
+	      u64 left = (u64)curr_ppb->pages_in * PAGE_SIZE;
+
+
+	      while (left) {
+
+
+		if (sem_wait(&s_prod)) {
+		  pr_info("Error waiting prod\n");
+		  return -1;
+		}
+
+		/* Get locks */
+
+		if (pthread_mutex_lock(&lock_done)) {
+		  pr_info("prod: Error while locking done\n");
+		  return -1;
+		}
+
+		/* Get block id */
+		block_id = pop(0);
+
+		if (pthread_mutex_unlock(&lock_done)) {
+		  pr_info("Error while unlocking done\n");
+		  return -1;
+		}
+
+		if (block_id == -1) {
+		  pr_info("Error: can't pop, done is empty\n");
+		  return -1;
+		}
+
+		char *t_buf = input_bufs + (block_id * (8 + page_len));
+
+		/* Read in data
+		 * ssize_t is 8 byte, but we need 4. Should be ok with our page_len.
+		 */
+   		status = read(curr_ppb->p[0], t_buf + 8, page_len);
+		if (status <= 0) {
+		  pr_info("Error while reading in to userspace\n");
+		  return -1;
+		}
+
+
+		uncomp_bytes += status;
+
+		memcpy(t_buf, &prod_count_tmp, 4);
+		memcpy(t_buf + 4, &status, 4);
+
+		left -= status;
+		prod_count_tmp += 1;
+
+		if (pthread_mutex_lock(&lock_ready)) {
+		  pr_info("prod: Error while locking ready\n");
+		  return -1;
+		}
+
+		if (insert(block_id, 1)) {
+		  pr_info("prod: error while inserting to ready: full\n");
+		  return -1;
+		}
+
+		if (pthread_mutex_unlock(&lock_ready)) {
+		  pr_info("Error while unlocking ready\n");
+		  return -1;
+		}
+
+		sem_post(&s_cons);
+	      }
+	    }
+
+
+	    prod_count = prod_count_tmp;
+
+	    for (int i = 0; i < n_threads; i++) {
+	      thread_ret = pthread_join(thread_ids[i], NULL);
+	      if (thread_ret) {
+		pr_info("error: pthread_join() returned %d for delta_thread %d\n", thread_ret, i);
+		return -1;
+	      }
+	    }
+
+
+	    if (pthread_mutex_destroy(&lock_ready)) {
+	      pr_info("error: could not destroy lock_ready\n");
+	      return -1;
+	    }
+
+	    if (pthread_mutex_destroy(&lock_done)) {
+	      pr_info("error: could not destroy lock_done\n");
+	      return -1;
+	    }
+
+	    if (sem_destroy(&s_cons)) {
+	      pr_info("Error while destroying s_cons\n");
+	      return -1;
+	    }
+
+	    if (sem_destroy(&s_prod)) {
+	      pr_info("Error while destroying s_prod\n");
+	      return -1;
+	    }
+
+
+	  }
+
 	}
 
-	if (mdc->lazy)
-		memcpy(pargs_iovs(args), pp->iovs,
-		       sizeof(struct iovec) * pp->nr_iovs);
 
-	/*
-	 * Faking drain_pages for pre-dump here. Actual drain_pages for pre-dump
-	 * will happen after task unfreezing in cr_pre_dump_finish(). This is
-	 * actual optimization which reduces time for which process was frozen
-	 * during pre-dump.
-	 */
-	if (mdc->pre_dump && opts.pre_dump_mode == PRE_DUMP_READ)
-		ret = 0;
-	else
-		ret = drain_pages(pp, ctl, args);
-
-	if (!ret && !mdc->pre_dump)
-		ret = xfer_pages(pp, &xfer);
 	if (ret)
 		goto out_xfer;
 
@@ -557,13 +1174,14 @@ static int __parasite_dump_pages_seized(struct pstree_item *item,
 	 * Step 4 -- clean up
 	 */
 
+
 	ret = task_reset_dirty_track(item->pid->real);
 	if (ret)
 		goto out_xfer;
 	exit_code = 0;
 out_xfer:
 	if (!mdc->pre_dump)
-		xfer.close(&xfer);
+	  xfer.close(&xfer, 1);
 out_pp:
 	if (ret || !(mdc->pre_dump || mdc->lazy))
 		destroy_page_pipe(pp);
@@ -582,9 +1200,7 @@ int parasite_dump_pages_seized(struct pstree_item *item,
 {
 	int ret;
 	struct parasite_dump_pages_args *pargs;
-
 	pargs = prep_dump_pages_args(ctl, vma_area_list, mdc->pre_dump);
-
 	/*
 	 * Add PROT_READ protection for all VMAs we're about to
 	 * dump if they don't have one. Otherwise we'll not be
