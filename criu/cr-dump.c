@@ -84,6 +84,8 @@
 #include "timens.h"
 #include "img-streamer.h"
 
+#include <lz4frame.h>
+//#include "glob_vars.h"
 /*
  * Architectures can overwrite this function to restore register sets that
  * are not covered by ptrace_set/get_regs().
@@ -1485,6 +1487,19 @@ static int cr_pre_dump_finish(int status)
 	struct pstree_item *item;
 	int ret;
 
+	LZ4F_compressionContext_t lz4ctx;
+	unsigned have;
+
+
+	const LZ4F_preferences_t kPrefs = {
+						  { LZ4F_max256KB, LZ4F_blockLinked, LZ4F_noContentChecksum, LZ4F_frame,
+						    0 /* unknown content size */, 0 /* no dictID */ , LZ4F_noBlockChecksum },
+						  0,   /* compression level; 0 == default */
+						  0,   /* autoflush */
+						  0,   /* favor decompression speed */
+						  { 0, 0, 0 },  /* reserved, must be set to 0 */
+	};
+
 	/*
 	 * Restore registers for tasks only. The threads have not been
 	 * infected. Therefore, the thread register sets have not been changed.
@@ -1511,40 +1526,195 @@ static int cr_pre_dump_finish(int status)
 
 	pr_info("Pre-dumping tasks' memory\n");
 	for_each_pstree_item(item) {
-		struct parasite_ctl *ctl = dmpi(item)->parasite_ctl;
-		struct page_pipe *mem_pp;
-		struct page_xfer xfer;
+	  struct parasite_ctl *ctl = dmpi(item)->parasite_ctl;
+	  struct page_pipe *mem_pp;
+	  struct page_xfer xfer;
+	  //void *temp_buf, *temp_buf_comp;
+	  struct page_pipe_buf *curr_ppb;
+	  int ret;
+	  pthread_t thread_ids[n_threads];
+	  u32 prod_count_tmp = 0;
+	  int thread_ret;
+	  int block_id;
+	  int32_t status1;
 
-		if (!ctl)
-			continue;
 
-		pr_info("\tPre-dumping %d\n", vpid(item));
-		timing_start(TIME_MEMWRITE);
-		ret = open_page_xfer(&xfer, CR_FD_PAGEMAP, vpid(item));
-		if (ret < 0)
-			goto err;
+	  if (!ctl)
+	    continue;
 
-		mem_pp = dmpi(item)->mem_pp;
+	  pr_info("\tPre-dumping %d\n", vpid(item));
+	  timing_start(TIME_MEMWRITE);
+	  ret = open_page_xfer(&xfer, CR_FD_PAGEMAP, vpid(item), 1);
+	  if (ret < 0)
+	    goto err;
 
-		if (opts.pre_dump_mode == PRE_DUMP_READ) {
-			timing_stop(TIME_MEMWRITE);
-			ret = page_xfer_predump_pages(item->pid->real,
-							&xfer, mem_pp);
-		} else {
-			ret = page_xfer_dump_pages(&xfer, mem_pp);
+	  mem_pp = dmpi(item)->mem_pp;
+
+	  if (opts.pre_dump_mode == PRE_DUMP_READ) {
+	    timing_stop(TIME_MEMWRITE);
+	    ret = page_xfer_predump_pages(item->pid->real,
+					  &xfer, mem_pp);
+	  } else {
+
+	    if (pthread_mutex_init(&lock_ready, NULL)) {
+	      pr_info("error: could not initialize lock_ready\n");
+	      return -1;
+	    }
+	    if (pthread_mutex_init(&lock_done, NULL)) {
+	      pr_info("error: could not initialize lock_done\n");
+	      return -1;
+	    } 	    if (sem_init(&s_prod, 0, n_threads)) {
+	      pr_info("Error initializing semaphore s_prod\n");
+	      return -1;
+	    }
+	    if (sem_init(&s_cons, 0, 0)) {
+	      pr_info("Error initializing semaphore s_cons\n");
+	      return -1;
+	    }
+
+	    cons_count = 0;
+	    prod_count = 0;
+
+	    head_ready = -1;
+	    head_done = -1;
+
+	    for (int i = 0; i < n_threads; i++) {
+	      if (insert(i, 0)) {
+		pr_info("Error inserting\n");
+		return -1;
+	      }
+	    }
+
+	    clear_cache_count(del_caches);
+
+	    for (int i = 0; i < n_threads; i++) {
+	      thread_ret = pthread_create(thread_ids + i, NULL, delta_thread, (void *)(i));
+	      if (thread_ret) {
+		pr_info("error: pthread_create() returned %d for delta_thread %d\n", thread_ret, i);
+		return -1;
+	      }
+	    }
+
+
+	    ret = xfer_pagemap_comp(mem_pp, &xfer);
+
+
+	    /* For each ppb */
+	    list_for_each_entry(curr_ppb, &mem_pp->bufs, l) {
+
+	      u64 left = (u64)curr_ppb->pages_in * PAGE_SIZE;
+
+	      while (left) {
+
+		if (sem_wait(&s_prod)) {
+		  pr_info("Error waiting prod\n");
+		  return -1;
+		} 		
+
+		/* Get locks */
+		if (pthread_mutex_lock(&lock_done)) {
+		  pr_info("prod: Error while locking done\n");
+		  return -1;
 		}
 
-		xfer.close(&xfer);
+		/* Get block id */
+		block_id = pop(0);
 
-		if (ret)
-			goto err;
+		if (pthread_mutex_unlock(&lock_done)) {
+		  pr_info("Error while unlocking done\n");
+		  return -1;
+		} 		
 
-		timing_stop(TIME_MEMWRITE);
+		if (block_id == -1) {
+		  pr_info("Error: can't pop, done is empty\n");
+		  return -1;
+		}
 
-		destroy_page_pipe(mem_pp);
-		if (compel_cure_local(ctl))
-			pr_err("Can't cure local: something happened with mapping?\n");
+		char *t_buf = input_bufs + (block_id * (8 + page_len));
+		/* Read in data 	
+		 * ssize_t is 8 byte, but we need 4. Should be ok with our page_len. 	
+		 */
+
+		u64 target_len = (u64)page_len <= left ? (u64)page_len : left;
+		status1 = read(curr_ppb->p[0], t_buf + 8, target_len);
+		if (status1 <= 0) {
+		  pr_info("Error while reading in to userspace: %s, target_len = %llu\n", strerror(errno), target_len);
+		  return -1;
+		}
+		else if (status1 != target_len) {
+		  pr_info("status = %lld, target_len = %llu\n", status1, target_len);
+		  return -1;
+		}
+
+
+		uncomp_bytes += status1;
+		memcpy(t_buf, &prod_count_tmp, 4);
+		memcpy(t_buf + 4, &status1, 4);
+		left -= status1;
+
+
+		prod_count_tmp += 1;
+		if (pthread_mutex_lock(&lock_ready)) {
+		  pr_info("prod: Error while locking ready\n");
+		  return -1;
+		}
+		if (insert(block_id, 1)) {
+		  pr_info("prod: error while inserting to ready: full\n");
+		  return -1;
+		}
+		if (pthread_mutex_unlock(&lock_ready)) {
+		  pr_info("Error while unlocking ready\n");
+		  return -1;
+		}
+
+		sem_post(&s_cons);
+	      }
+
+	    }
+
+	    prod_count = prod_count_tmp;
+	    for (int i = 0; i < n_threads; i++) {
+	      thread_ret = pthread_join(thread_ids[i], NULL);
+	      if (thread_ret) {
+		pr_info("error: pthread_join() returned %d for delta_thread %d\n", thread_ret, i);
+		return -1;
+	      }
+	    }
+	    if (pthread_mutex_destroy(&lock_ready)) {
+	      pr_info("error: could not destroy lock_ready\n");
+	      return -1;
+	    }
+	    if (pthread_mutex_destroy(&lock_done)) {
+	      pr_info("error: could not destroy lock_done\n");
+	      return -1;
+	    }
+	    if (sem_destroy(&s_cons)) {
+	      pr_info("Error while destroying s_cons\n");
+	      return -1;
+	    }
+	    if (sem_destroy(&s_prod)) {
+	      pr_info("Error while destroying s_prod\n");
+	      return -1;
+	    }
+
+
+	  }
+
+	  xfer.close(&xfer, 1);
+
+	  if (ret)
+	    goto err;
+
+	  timing_stop(TIME_MEMWRITE);
+
+	  destroy_page_pipe(mem_pp);
+	  if (compel_cure_local(ctl))
+	    pr_err("Can't cure local: something happened with mapping?\n");
 	}
+
+
+	pr_info("0g112: uncmp_bytes(MB) %llu comp_bytes(MB) %llu comp_ratio %f\n", uncomp_bytes/1000000, comp_bytes/1000000, comp_bytes/(uncomp_bytes*1.0));
+
 
 	free_pstree(root_item);
 	seccomp_free_entries();
@@ -1634,6 +1804,9 @@ int cr_pre_dump_tasks(pid_t pid)
 
 	/* Errors handled later in detect_pid_reuse */
 	parent_ie = get_parent_inventory();
+
+	pr_info("initializing byte counters\n");
+
 
 	for_each_pstree_item(item)
 		if (pre_dump_one_task(item, parent_ie))
@@ -1872,10 +2045,17 @@ int cr_dump_tasks(pid_t pid)
 	/* Errors handled later in detect_pid_reuse */
 	parent_ie = get_parent_inventory();
 
+	pr_info("initializing byte counters\n");
+
+
 	for_each_pstree_item(item) {
 		if (dump_one_task(item, parent_ie))
 			goto err;
 	}
+
+
+        pr_info("0g112: uncmp_bytes(MB) %llu comp_bytes(MB) %llu comp_ratio %f\n", uncomp_bytes/1000000, comp_bytes/1000000, comp_bytes/(uncomp_bytes*1.0));
+
 
 	if (parent_ie) {
 		inventory_entry__free_unpacked(parent_ie, NULL);

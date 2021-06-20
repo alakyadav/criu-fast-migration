@@ -7,6 +7,8 @@
 #include <sys/wait.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
+#include <math.h>
+
 
 #undef LOG_PREFIX
 #define LOG_PREFIX "page-xfer: "
@@ -27,14 +29,17 @@
 #include "stats.h"
 #include "tls.h"
 
-static int page_server_sk = -1;
+#include <pthread.h>
+#include "mem.h"
+#include "config.h"
+#include "xdelta3.h"
+#include <semaphore.h>
+#include <time.h>
+#include <errno.h>
 
-struct page_server_iov {
-	u32	cmd;
-	u32	nr_pages;
-	u64	vaddr;
-	u64	dst_id;
-};
+static int page_server_sk = -1;
+static int page_server_sk_data = -1;
+
 
 static void psi2iovec(struct page_server_iov *ps, struct iovec *iov)
 {
@@ -49,6 +54,10 @@ static void psi2iovec(struct page_server_iov *ps, struct iovec *iov)
 #define PS_IOV_PARENT	5
 #define PS_IOV_ADD_F	6
 #define PS_IOV_GET	7
+#define PS_IOV_COMP     8
+#define PS_LONE         9
+#define PS_END_COMP     10
+#define PS_DONE      11
 
 #define PS_IOV_FLUSH		0x1023
 #define PS_IOV_FLUSH_N_CLOSE	0x1024
@@ -152,7 +161,7 @@ static inline int send_psi_flags(int sk, struct page_server_iov *pi, int flags)
 	return 0;
 }
 
-static inline int send_psi(int sk, struct page_server_iov *pi)
+inline int send_psi(int sk, struct page_server_iov *pi)
 {
 	return send_psi_flags(sk, pi, 0);
 }
@@ -202,17 +211,65 @@ static int write_pagemap_to_server(struct page_xfer *xfer, struct iovec *iov, u3
 	return send_psi(xfer->sk, &pi);
 }
 
-static void close_server_xfer(struct page_xfer *xfer)
+static int write_pagemap_to_server_comp(struct page_xfer *xfer, struct iovec *iov, u32 flags)
 {
+
+  if (iov->iov_len % PAGE_SIZE) {
+    pr_info("error: iov_len % PAGE_SIZE is not zero\n");
+    return -1;
+  }  
+
+	struct page_server_iov pi = {
+		.cmd = encode_ps_cmd(PS_IOV_COMP, flags),
+		.nr_pages = iov->iov_len / PAGE_SIZE,
+		.vaddr = encode_pointer(iov->iov_base),
+		.dst_id = xfer->dst_id,
+	};
+
+	return send_psi(xfer->sk, &pi);
+}
+
+static void close_server_xfer(struct page_xfer *xfer, u8 comp)
+{
+  if (comp) {
+    struct page_server_iov pi_end_comp = {
+      .cmd = PS_END_COMP,
+      .dst_id = xfer->dst_id,
+      .nr_pages = prod_count,
+    };
+
+    if (send_psi(xfer->sk, &pi_end_comp)) {
+      pr_info("error: Could not send PS_END_COMP\n");
+    }
+    else {
+      pr_info("sent packet marking end of compression\n");
+    }
+  }
+
 	xfer->sk = -1;
 }
 
-static int open_page_server_xfer(struct page_xfer *xfer, int fd_type, unsigned long img_id)
+int open_page_server_data(struct page_xfer *xfer) {
+  //xfer->data = page_server_sk_data;
+  return 0;
+}
+
+static int open_page_server_xfer(struct page_xfer *xfer, int fd_type, unsigned long img_id, u8 comp)
 {
 	char has_parent;
 	struct page_server_iov pi = {
 		.cmd = PS_IOV_OPEN2,
 	};
+
+	if (comp == 1) {
+	  pi.comp = 1;
+	  pr_info("Set pi.comp == 1, img_id = %lu\n", img_id);
+
+	  xfer->write_pagemap_comp = write_pagemap_to_server_comp;
+	}
+	else {
+	  pi.comp = 0;
+	}
 
 	xfer->sk = page_server_sk;
 	xfer->write_pagemap = write_pagemap_to_server;
@@ -225,6 +282,20 @@ static int open_page_server_xfer(struct page_xfer *xfer, int fd_type, unsigned l
 	if (send_psi(xfer->sk, &pi)) {
 		pr_perror("Can't write to page server");
 		return -1;
+	}
+
+	if (comp == 1) {
+	  struct cache_info ci = {
+	    .idx_len = idx_len,
+	    .bound = bound,
+	    .page_len = page_len,
+	    .n_threads = n_threads,
+	  };
+
+	  if (send(xfer->sk, &ci, sizeof(ci), 0) != sizeof(ci)) {
+	    pr_info("error: Could not send whole of ci\n");
+	    return -1;
+	  }
 	}
 
 	/* Push the command NOW */
@@ -344,7 +415,7 @@ static int write_pagemap_loc(struct page_xfer *xfer, struct iovec *iov, u32 flag
 	return 0;
 }
 
-static void close_page_xfer(struct page_xfer *xfer)
+static void close_page_xfer(struct page_xfer *xfer, u8 comp)
 {
 	if (xfer->parent != NULL) {
 		xfer->parent->close(xfer->parent);
@@ -414,13 +485,13 @@ out:
 	return 0;
 }
 
-int open_page_xfer(struct page_xfer *xfer, int fd_type, unsigned long img_id)
+int open_page_xfer(struct page_xfer *xfer, int fd_type, unsigned long img_id, u8 comp)
 {
 	xfer->offset = 0;
 	xfer->transfer_lazy = true;
 
 	if (opts.use_page_server)
-		return open_page_server_xfer(xfer, fd_type, img_id);
+	  return open_page_server_xfer(xfer, fd_type, img_id, comp);
 	else
 		return open_page_local_xfer(xfer, fd_type, img_id);
 }
@@ -434,6 +505,20 @@ static int page_xfer_dump_hole(struct page_xfer *xfer,
 			(unsigned int)(hole->iov_len / PAGE_SIZE));
 
 	if (xfer->write_pagemap(xfer, hole, flags))
+		return -1;
+
+	return 0;
+}
+
+static int page_xfer_dump_hole_comp(struct page_xfer *xfer,
+			       struct iovec *hole, u32 flags)
+{
+	BUG_ON(hole->iov_base < (void *)xfer->offset);
+	hole->iov_base -= xfer->offset;
+	pr_debug("\th %p [%u]\n", hole->iov_base,
+			(unsigned int)(hole->iov_len / PAGE_SIZE));
+
+	if (xfer->write_pagemap_comp(xfer, hole, flags))
 		return -1;
 
 	return 0;
@@ -465,6 +550,27 @@ static int dump_holes(struct page_xfer *xfer, struct page_pipe *pp,
 
 		hole_flags = get_hole_flags(pp, *cur_hole);
 		ret = page_xfer_dump_hole(xfer, &hole, hole_flags);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+static int dump_holes_comp(struct page_xfer *xfer, struct page_pipe *pp,
+		      unsigned int *cur_hole, void *limit)
+{
+	int ret;
+
+	for (; *cur_hole < pp->free_hole ; (*cur_hole)++) {
+		struct iovec hole = pp->holes[*cur_hole];
+		u32 hole_flags;
+
+		if (limit && hole.iov_base >= limit)
+			break;
+
+		hole_flags = get_hole_flags(pp, *cur_hole);
+		ret = page_xfer_dump_hole_comp(xfer, &hole, hole_flags);
 		if (ret)
 			return ret;
 	}
@@ -887,6 +993,7 @@ int page_xfer_dump_pages(struct page_xfer *xfer, struct page_pipe *pp)
 	unsigned int cur_hole = 0;
 	int ret;
 
+
 	pr_debug("Transferring pages:\n");
 
 	list_for_each_entry(ppb, &pp->bufs, l) {
@@ -918,6 +1025,104 @@ int page_xfer_dump_pages(struct page_xfer *xfer, struct page_pipe *pp)
 	}
 
 	return dump_holes(xfer, pp, &cur_hole, NULL);
+}
+
+int page_xfer_dump_pages_comp(struct page_xfer *xfer, void *buf1, unsigned have)
+{
+  int ret;
+  struct page_server_iov pi = {};
+  int val;
+
+  pi.cmd = PS_DONE;
+  pi.nr_pages = 0;
+  pi.comp = 1;
+  pi.dst_id = xfer->dst_id; 
+
+  if (send_psi(xfer->sk, &pi)) {
+    pr_info("error: Could not send page dump psi\n");  
+  }
+  else {
+    pr_info("Sent special packet with size expectation %u\n", pi.nr_pages);
+  }
+
+  pr_info("Successfully sent iteration begin packet\n");
+
+  return 0;
+}
+
+char *get_line(u64 n, int tid) {
+  if (n >= num_lines) {
+    pr_info("error: line is NULL\n");
+    exit(1);
+  }
+
+  return del_caches[tid] + (n * line_len);
+}
+
+int64_t *get_count(char *line) {
+  if (!line)
+    return NULL;  
+  return (int64_t *)(line + page_len);
+}
+
+u64 get_key_buf(char *buf) {
+  /*
+  u16 ans = 0;
+  u16 factor = pow(2, idx_len - 1);
+
+  for (int i = 0; i < idx_len; i++) {
+    ans += factor * (*((unsigned char *)buf + i));
+    factor /= 2;
+  }
+  */
+
+  if (idx_len == 1)
+    return *(u8 *)(buf);
+  else
+    return *(u16 *)(buf);
+
+
+}
+
+
+int page_xfer_dump_pagemap_comp(struct page_xfer *xfer, struct page_pipe *pp)
+{
+  struct page_pipe_buf *ppb;
+  unsigned int cur_hole = 0;
+  int ret;
+
+  pr_info("Transferring all pagemap iovecs at once:\n");
+
+  list_for_each_entry(ppb, &pp->bufs, l) {
+    unsigned int i;
+
+    pr_debug("\tbuf %d/%d\n", ppb->pages_in, ppb->nr_segs);
+
+    for (i = 0; i < ppb->nr_segs; i++) {
+      struct iovec iov = ppb->iov[i];
+      u32 flags;
+
+      ret = dump_holes_comp(xfer, pp, &cur_hole, iov.iov_base);
+      if (ret)
+	return ret;
+
+      xfer->offset = 0;
+      pr_info("dump_holes_comp returned %d\n", ret);
+      pr_info("iov.iov_base = %p, xfer->offset = %p\n", iov.iov_base, (void *)xfer->offset);
+
+      BUG_ON(iov.iov_base < (void *)xfer->offset);
+      iov.iov_base -= xfer->offset;
+      pr_debug("\tp %p [%u]\n", iov.iov_base,
+	       (unsigned int)(iov.iov_len / PAGE_SIZE));
+
+      flags = ppb_xfer_flags(xfer, ppb);
+
+      if (xfer->write_pagemap_comp(xfer, &iov, flags))
+	return -1;
+    }
+  }
+
+  return dump_holes_comp(xfer, pp, &cur_hole, NULL);
 }
 
 /*
@@ -1023,7 +1228,7 @@ static struct pipe_read_dest pipe_read_dest = {
 static void page_server_close(void)
 {
 	if (cxfer.dst_id != ~0)
-		cxfer.loc_xfer.close(&cxfer.loc_xfer);
+	  cxfer.loc_xfer.close(&cxfer.loc_xfer, 0);
 	if (pipe_read_dest.sink_fd != -1) {
 		close(pipe_read_dest.sink_fd);
 		close(pipe_read_dest.p[0]);
@@ -1031,10 +1236,96 @@ static void page_server_close(void)
 	}
 }
 
-static int page_server_open(int sk, struct page_server_iov *pi)
+void clear_cache_count(char **dedup_cache) 
+{
+  for (int i = 0; i < n_threads; i++) {
+    char *curr_line = dedup_cache[i];
+    long long line_no = 0;                                                                                  
+
+    while (line_no < num_lines) {
+      int64_t *count = get_count(curr_line);                                                              
+      *count = -1;                                                                                    
+      line_no++;                                                                                      
+      curr_line += line_len;                                                                          
+    }
+    pr_info("cleaned cache\n");
+  }
+}
+
+
+void clear_cache_dirty(char *output_bufs)
+{
+  char *curr_line = output_bufs;
+  int buf_no = 0;
+
+  while (buf_no < n_oblocks) {
+    *(u32 *)(curr_line + 4) = 0;
+    buf_no += 1;
+    curr_line += (8 + page_len);
+  }
+}
+
+
+static int page_server_open(int sk, struct page_server_iov *pi, u8 comp, struct cache_info *dummy)
 {
 	int type;
 	unsigned long id;
+	size_t ret;
+	struct cache_info ci;
+
+	if (comp) {
+	  ret = __recv(sk, &ci, sizeof(ci), MSG_WAITALL);
+
+	  if (!ret) {
+	    pr_info("error:  __recv returned %d on ci\n", ret);
+	    return -1;
+	  }
+
+	  idx_len = ci.idx_len;
+	  bound = ci.bound;
+	  page_len = ci.page_len;
+	  n_threads = ci.n_threads;
+
+	  /* | Data | Count (8) */
+	  num_lines = pow(2, idx_len * 8);
+	  line_len = page_len + 8;
+
+	  if (!del_caches) {
+
+
+	    del_caches = mmap(NULL, sizeof(char *) * n_threads,  PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+	    /* Allocate per-thread cache */
+	    for (int i = 0; i < n_threads; i++) {
+	      del_caches[i] = mmap(NULL, line_len * num_lines,  PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	      if (del_caches[i] == MAP_FAILED) {
+		pr_info("error: del_caches mmap failed\n");
+		return -1;
+	      }
+	    }
+
+	    /* Allocate input buffers 
+	     * | Seq no (4) | Len (4) | Line (8) | Data |
+	     */
+	    input_bufs = mmap(NULL, n_threads * (16 + (2 * page_len)),  PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+	    if (input_bufs == MAP_FAILED) {
+	      pr_info("error: input_bufs mmap failed\n");
+	      return -1;
+	    }
+
+	    /* | Len (4) | Valid (4) | Data | */
+	    output_bufs = mmap(NULL, n_oblocks * (8 + page_len), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	  }
+
+	  stack_ready = mmap(NULL, sizeof(int) * n_threads,  PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	  stack_done = mmap(NULL, sizeof(int) * n_threads,  PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+
+	  clear_cache_count(del_caches);
+	  clear_cache_dirty(output_bufs);
+
+	}
 
 	type = decode_pm(pi->dst_id, &id);
 	if (type == -1) {
@@ -1055,7 +1346,7 @@ static int page_server_open(int sk, struct page_server_iov *pi)
 		char has_parent = !!cxfer.loc_xfer.parent;
 		if (__send(sk, &has_parent, 1, 0) != 1) {
 			pr_perror("Unable to send response");
-			close_page_xfer(&cxfer.loc_xfer);
+			close_page_xfer(&cxfer.loc_xfer, 0);
 			return -1;
 		}
 	}
@@ -1067,7 +1358,7 @@ static int prep_loc_xfer(struct page_server_iov *pi)
 {
 	if (cxfer.dst_id != pi->dst_id) {
 		pr_warn("Deprecated IO w/o open\n");
-		return page_server_open(-1, pi);
+		return page_server_open(-1, pi, 0, NULL);
 	} else
 		return 0;
 }
@@ -1140,6 +1431,24 @@ static int page_server_add(int sk, struct page_server_iov *pi, u32 flags)
 	return 0;
 }
 
+
+static int page_server_iov_add_comp(int sk, struct page_server_iov *pi, u32 flags)
+{
+	size_t len;
+	struct page_xfer *lxfer = &cxfer.loc_xfer;
+	struct iovec iov;
+
+
+	if (prep_loc_xfer(pi))
+		return -1;
+
+	psi2iovec(pi, &iov);
+	if (lxfer->write_pagemap(lxfer, &iov, flags))
+		return -1;
+
+	return 0;
+}
+
 static int page_server_get_pages(int sk, struct page_server_iov *pi)
 {
 	struct pstree_item *item;
@@ -1186,11 +1495,201 @@ static int page_server_get_pages(int sk, struct page_server_iov *pi)
 	return 0;
 }
 
+int seq_idx(u64 seq_no) {
+  /* Assumes seq_no is in current range */
+
+  if (min_idx == 0) {
+    /* min_idx on top, max_idx on bottom */
+    return seq_no - min_seq;
+  }
+  else if (min_seq + (n_oblocks - 1 - min_idx) >= seq_no) {
+    /* In lower part */
+    return min_idx + (seq_no - min_seq);
+  }
+  else {
+    /* In upper half */
+    return max_idx - (max_seq - seq_no);
+  }
+}
+
+
+u32 is_dirty(int idx) {
+  char *buf = output_bufs + (idx * (8 + page_len));
+  return *(u32 *)(buf + 4);
+}
+
+
+void *data_thread_write(void *vargp) {
+  struct page_xfer *lxfer = &cxfer.loc_xfer;
+  int img_fd_wr = img_raw_fd(lxfer->pi);
+  int done = 0;
+
+  while (!done) {
+    if (pthread_mutex_lock(&lock_ready)) {
+      pr_info("prod: Error while locking ready\n");
+      exit(1);
+    }
+
+    while (is_dirty(min_idx)) {
+      char *buf = output_bufs + (min_idx * (8 + page_len));
+      u32 len = *(u32 *)buf;
+      if (write(img_fd_wr, buf + 8, len) != len) {
+	pr_info("prod: error while writing to file\n");
+      }
+
+
+      min_idx = (min_idx == n_oblocks - 1) ? 0 : min_idx + 1;
+      min_seq += 1;
+
+      max_idx = (max_idx == n_oblocks - 1) ? 0 : max_idx + 1;
+      max_seq += 1;
+
+      *(u32 *)(buf + 4) = 0;
+
+      cons_count += 1;
+
+
+    }
+
+
+    if (prod_count > 0 && cons_count == prod_count) {
+      done = 1;
+    }
+
+    if (pthread_mutex_unlock(&lock_ready)) {
+      pr_info("prod: Error while unlocking ready\n");
+      exit(1);
+    }
+  }
+}
+
+
+void *data_thread_recv(void *vargp) {
+
+  int sk;
+  int tid;
+
+  u32 o_len;
+  u32 seq_no;
+  u64 key;
+  int done = 0;
+  char *t_buf;
+  char *i_buf;
+  char *line;
+  int64_t *curr_count;
+
+  i_buf = mmap(NULL, 8 + page_len,  PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+  tid = (int)vargp;
+  sk = ask_data[tid];
+  t_buf = input_bufs + (tid * (16 + (2 * page_len)));
+
+
+  while (1) {
+    /* Termination:
+     * Threads may test equality of prod_count and cons_count to end, but
+     * because it is a non-atomic check, it may happen that a thread witnesses
+     * the condiiton unsatisfied and goes to block on recv(), and then the 
+     * final block is written to satisfy the equality. But by this time, the
+     * first thread is already blocked indefinitely. So instead, the main thread
+     * polls for equality and then cancels all threads.
+     */
+
+    if (recv(sk, t_buf, 16, MSG_WAITALL) != 16) {
+      pr_info("error: could not receive 8 bytes\n");
+      exit(1);
+    }
+
+    seq_no = *(u32 *)(t_buf);
+    o_len = *(u32 *)(t_buf + 4);
+    key = *(u64 *)(t_buf + 8);
+
+
+    if (recv(sk, t_buf + 16, o_len,  MSG_WAITALL) != o_len) {
+      pr_info("error: could not receive data bytes\n");
+      exit(1);
+    }
+
+
+    line = get_line(key, tid);
+    curr_count = get_count(line);
+
+    if (*curr_count < 0 || *curr_count > bound) {
+      /* Put page in cache */
+      memcpy(line, t_buf + 16, o_len);
+      *curr_count = 0;
+
+      /* Also fetch any remaining (page_len - o_len) bytes to fill up the cache line */
+      if (page_len - o_len) {
+	if (recv(sk, line + o_len, page_len - o_len, MSG_WAITALL) != page_len - o_len) {
+	  pr_info("error: could not receive page_len - o_len bytes\n");
+	  exit(1);
+	}
+      }
+
+      /* Put original content in window */
+
+      *(u32 *)i_buf = o_len;
+      *(u32 *)(i_buf + 4) = 1;
+      memcpy(i_buf + 8, t_buf + 16, o_len);
+    }
+    else {
+      /* Just update cache count */
+      *curr_count += 1;
+
+      /* Decode in window */
+      u32 size;
+      int ret = xd3_decode_memory(t_buf + 16, o_len, line, page_len, i_buf + 8, &size, page_len, del_flags);
+      if (ret) {
+	pr_info("error decoding: %s\n", xd3_strerror(ret));
+	exit(1);
+      }
+
+      *(u32 *)i_buf = size;
+      *(u32 *)(i_buf + 4) = 1;
+    }
+
+    done = 0;
+    while (!done) {
+      if (pthread_mutex_lock(&lock_ready)) {
+	pr_info("prod: Error while locking ready\n");
+	exit(1);
+      }
+
+      if (seq_no >= min_seq && seq_no <= max_seq) {
+	/* Decode and write to buf */
+	int idx = seq_idx(seq_no);
+	char *o_buf = output_bufs + (idx * (8 + page_len));
+
+	memcpy(o_buf, i_buf, 8 + page_len);
+	done = 1;
+      }
+
+      if (pthread_mutex_unlock(&lock_ready)) {
+	pr_info("prod: Error while unlocking ready\n");
+	exit(1);
+      }
+    }
+  }
+
+  if(close(sk)) {
+    pr_info("error: close(sk) returned non zero\n");
+  }
+}
+
+
 static int page_server_serve(int sk)
 {
 	int ret = -1;
 	bool flushed = false;
 	bool receiving_pages = !opts.lazy_pages;
+	int carry = 0;
+
+	int thread_recv_ret;
+	int thread_write_ret;
+	pthread_t *thread_recv;
+	pthread_t thread_write;
+
 
 	if (receiving_pages) {
 		/*
@@ -1216,10 +1715,15 @@ static int page_server_serve(int sk)
 	while (1) {
 		struct page_server_iov pi;
 		u32 cmd;
+		u8 comp;
+
 
 		ret = __recv(sk, &pi, sizeof(pi), MSG_WAITALL);
-		if (!ret)
-			break;
+
+		if (!ret) {
+		  pr_info("__recv returned %d, breaking\n", ret);
+		  break;
+		}
 
 		if (ret != sizeof(pi)) {
 			pr_perror("Can't read pagemap from socket");
@@ -1229,14 +1733,42 @@ static int page_server_serve(int sk)
 
 		flushed = false;
 		cmd = decode_ps_cmd(pi.cmd);
+		comp = pi.comp;
+
 
 		switch (cmd) {
 		case PS_IOV_OPEN:
-			ret = page_server_open(-1, &pi);
+		  ret = page_server_open(-1, &pi, 0, NULL);
 			break;
 		case PS_IOV_OPEN2:
-			ret = page_server_open(sk, &pi);
-			break;
+		  {
+		    ret = page_server_open(sk, &pi, comp, NULL);
+
+		    if (pthread_mutex_init(&lock_ready, NULL)) {
+		      pr_info("error: could not initialize lock_ready\n");
+		      ret = 1;
+		      break;
+		    }
+
+		    min_seq = 0;
+		    max_seq = n_oblocks - 1;
+
+		    min_idx = 0;
+		    max_idx = n_oblocks - 1;
+
+		    prod_count = 0;
+		    cons_count = 0;
+
+		    thread_recv = mmap(NULL, sizeof(pthread_t) * n_threads,  PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+		    for (int i = 0; i < n_threads; i++) {
+		      thread_recv_ret = pthread_create(thread_recv + i, NULL, data_thread_recv, (void *)i);
+		    }
+
+		    thread_write_ret = pthread_create(&thread_write, NULL, data_thread_write, NULL);
+
+		    break;
+		  }
 		case PS_IOV_PARENT:
 			ret = page_server_check_parent(sk, &pi);
 			break;
@@ -1256,11 +1788,20 @@ static int page_server_serve(int sk)
 			ret = page_server_add(sk, &pi, flags);
 			break;
 		}
+		case PS_IOV_COMP:
+		  {
+		    u32 flags;
+
+		    flags = decode_ps_flags(pi.cmd);
+
+		    ret = page_server_iov_add_comp(sk, &pi, flags);
+
+		    break;
+		  }
 		case PS_IOV_FLUSH:
 		case PS_IOV_FLUSH_N_CLOSE:
 		{
 			int32_t status = 0;
-
 			ret = 0;
 
 			/*
@@ -1278,6 +1819,56 @@ static int page_server_serve(int sk)
 		case PS_IOV_GET:
 			ret = page_server_get_pages(sk, &pi);
 			break;
+
+		case PS_END_COMP:
+		  {
+		    ret = 0;
+		    prod_count = pi.nr_pages;
+		    void *canceled;
+		    /* Wait till the writer thread exits,
+		     * then kill all receiver threads.
+		     */
+		    if (pthread_join(thread_write, NULL)) {
+		      pr_info("error: Could not join writer thread\n");
+		      ret = 1;
+		      break;
+		    }
+
+		    for (int i = 0; i < n_threads; i++) {
+		      if (pthread_cancel(thread_recv[i])) {
+			pr_info("error: Could not join writer thread\n");
+			ret = 1;
+			break;
+		      }
+		    }
+
+		    for (int i = 0; i < n_threads; i++) {
+		      if (pthread_join(thread_recv[i], &canceled)) {
+			pr_info("error: Could not join reader thread\n");
+			ret = 1;
+			break;
+		      }
+
+		      if (canceled != PTHREAD_CANCELED) {
+			pr_info("error: Reader thread was not cancelled\n");
+			ret = 1;
+			break;
+		      }
+		    }
+
+		    if (pthread_mutex_destroy(&lock_ready)) {
+		      pr_info("error: could not destroy lock_ready\n");
+		      ret = 1;
+		      break;
+		    }
+
+		    break;
+		  }
+		case PS_DONE:
+		  {
+		    ret = 0;
+		    break;
+		  }
 		default:
 			pr_err("Unknown command %u\n", pi.cmd);
 			ret = -1;
@@ -1285,7 +1876,10 @@ static int page_server_serve(int sk)
 		}
 
 		if (ret || (pi.cmd == PS_IOV_FLUSH_N_CLOSE))
-			break;
+		  {
+		    pr_info("breaking out of loop, ret == %d, pi.cmd == FLUSH_N_CLOSE? %d\n", pi.cmd == PS_IOV_FLUSH_N_CLOSE);
+		    break;
+		  }
 	}
 
 	if (receiving_pages && !ret && !flushed) {
@@ -1311,7 +1905,11 @@ static int page_server_serve(int sk)
 
 	pr_info("Session over\n");
 
-	close(sk);
+	if(close(sk)) {
+	  pr_info("error: close(sk) returned non zero\n");
+	}
+
+	pr_info("page_server_serve() returning %d\n", ret);
 	return ret;
 }
 
@@ -1414,11 +2012,15 @@ static int page_server_init_send(void)
 	return 0;
 }
 
+
 int cr_page_server(bool daemon_mode, bool lazy_dump, int cfd)
 {
 	int ask = -1;
+	//int ask_data[n_threads];
 	int sk = -1;
+	int sk_data[n_threads];
 	int ret;
+	ask_data = mmap(NULL, sizeof(int) * n_threads,  PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 
 	if (init_stats(DUMP_STATS))
 		return -1;
@@ -1438,6 +2040,17 @@ int cr_page_server(bool daemon_mode, bool lazy_dump, int cfd)
 	sk = setup_tcp_server("page", opts.addr, &opts.port);
 	if (sk == -1)
 		return -1;
+
+	for (int i = 1; i <= n_threads; i++) {
+	  unsigned short port_data = opts.port + i;
+	  sk_data[i - 1] = setup_tcp_server("page", opts.addr, &port_data);
+	  if (sk_data[i - 1] == -1) {
+	    pr_info("error: Could not serve sk_data at port %d\n", port_data);
+	    return -1;
+	  }
+	}
+
+
 no_server:
 
 	if (!daemon_mode && cfd >= 0) {
@@ -1452,6 +2065,7 @@ no_server:
 		}
 	}
 
+
 	ret = run_tcp_server(daemon_mode, &ask, cfd, sk);
 	if (ret != 0)
 		return ret > 0 ? 0 : -1;
@@ -1461,8 +2075,23 @@ no_server:
 		return -1;
 	}
 
+
+	/* Data Thread: Accept data connection after primary connection and then run the thread  */
+	for (int i = 1; i <= n_threads; i++) { 
+	  ret = run_tcp_server(daemon_mode, ask_data + i - 1, cfd, sk_data[i - 1]);
+	  if (ret != 0)
+	    return ret > 0 ? 0 : -1;
+
+	  if (tls_x509_init(ask_data[i - 1], true)) {
+	    close(sk_data[i - 1]);
+	    return -1;
+	  }
+	}
+
+
 	if (ask >= 0)
-		ret = page_server_serve(ask);
+	  ret = page_server_serve(ask);
+
 
 	if (daemon_mode)
 		exit(ret);
@@ -1481,7 +2110,7 @@ static int connect_to_page_server(void)
 		goto out;
 	}
 
-	page_server_sk = setup_tcp_client(opts.addr);
+	page_server_sk = setup_tcp_client(opts.addr, 0);
 	if (page_server_sk == -1)
 		return -1;
 
@@ -1489,7 +2118,24 @@ static int connect_to_page_server(void)
 		close(page_server_sk);
 		return -1;
 	}
-out:
+
+
+	/* Connect to data sockets */
+	threads_sockets = mmap(NULL, n_threads * sizeof(int), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+
+	for (int i = 1; i <= n_threads; i++) {
+	  threads_sockets[i - 1] = setup_tcp_client(opts.addr, i);
+	  if (threads_sockets[i - 1] == -1) {
+	    return -1;
+	  }
+	  tcp_cork(threads_sockets[i - 1], true);
+
+	  if (tls_x509_init(threads_sockets[i - 1], false)) {
+	    close(threads_sockets[i - 1]);
+	    return -1;
+	  }
+	}
+ out:
 	/*
 	 * CORK the socket at the very beginning. As per ANK
 	 * the corked by default socket with sporadic NODELAY-s

@@ -23,7 +23,10 @@ struct page_xfer {
 	int (*write_pagemap)(struct page_xfer *self, struct iovec *iov, u32 flags);
 	/* transfers pages related to previous pagemap */
 	int (*write_pages)(struct page_xfer *self, int pipe, unsigned long len);
-	void (*close)(struct page_xfer *self);
+  void (*close)(struct page_xfer *self, u8 comp);
+
+  int (*write_pagemap_comp)(struct page_xfer *self, struct iovec *iov, u32 flags);
+
 
 	/*
 	 * In case we need to dump pagemaps not as-is, but
@@ -48,7 +51,24 @@ struct page_xfer {
 	struct page_read *parent;
 };
 
-extern int open_page_xfer(struct page_xfer *xfer, int fd_type, unsigned long id);
+
+struct page_server_iov {
+	u32	cmd;
+	u32	nr_pages;
+	u64	vaddr;
+	u64	dst_id;
+        u8      comp;
+};
+
+struct cache_info {
+	u32	idx_len;
+	int64_t	bound;
+	u32	page_len;
+        u8      n_threads;
+};
+
+
+extern int open_page_xfer(struct page_xfer *xfer, int fd_type, unsigned long id, u8 comp);
 struct page_pipe;
 extern int page_xfer_dump_pages(struct page_xfer *, struct page_pipe *);
 extern int page_xfer_predump_pages(int pid, struct page_xfer *, struct page_pipe *);
@@ -58,6 +78,8 @@ extern int disconnect_from_page_server(void);
 
 extern int check_parent_page_xfer(int fd_type, unsigned long id);
 
+extern int page_xfer_dump_pagemap_comp(struct page_xfer *xfer, struct page_pipe *pp);
+extern int page_xfer_dump_pages_comp(struct page_xfer *, void *, unsigned);
 /*
  * The post-copy migration makes it necessary to receive pages from
  * remote dump. The protocol we use for that is quite simple:
@@ -75,4 +97,6 @@ typedef int (*ps_async_read_complete)(unsigned long img_id, unsigned long vaddr,
 extern int page_server_start_read(void *buf, int nr_pages,
 		ps_async_read_complete complete, void *priv, unsigned flags);
 
+
+int send_psi(int, struct page_server_iov *);
 #endif /* __CR_PAGE_XFER__H__ */
